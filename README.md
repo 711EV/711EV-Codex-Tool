@@ -210,21 +210,14 @@ scripts/build.mjs          本地版本递增与桌面测试包脚本
 .github/workflows/         Windows/macOS 正式发布流程
 ```
 
-## 相关链接
-
-- [使用教程](https://docs.711ev.com/#/711ev-relay/guide/codex-tool)
-- [QQ 交流群](https://qm.qq.com/q/e9xHZxgN4Q)
-- [711EV 中转站](https://ai.711ev.com/)
-- [推荐梯子](https://www.tntv2.net/auth/register?code=oow59s)
-- [GitHub 项目](https://github.com/711EV/711EV-Codex-Tool)
-
 ## 许可证
 
 项目代码采用 [MIT License](LICENSE)，版权归 `711EV` 所有。项目名称、`711EV` 品牌和 Logo 不因 MIT License 自动获得商标或品牌授权。
 
 ## 关于我们
 
-- 711EV导航：[https://www.711ev.com](https://www.711ev.com)
-- 711EV文档：[https://docs.711ev.com](https://docs.711ev.com)
-- 711EV中转：[https://ai.711ev.com](https://ai.711ev.com)
-- 711EV商店：[https://store.711ev.com](https://store.711ev.com)
+- [711EV导航](https://www.711ev.com)
+- [711EV文档](https://docs.711ev.com)
+- [711EV中转](https://ai.711ev.com)
+- [711EV商店](https://store.711ev.com)
+- [QQ 交流群](https://qm.qq.com/q/e9xHZxgN4Q)
