@@ -196,7 +196,7 @@ npm run build
 - 本地预览程序：`dist/`
 - 便携数据目录：`dist/CodexLocalSync.data/`
 
-GitHub 发布构建的维护说明见 [发布流程](.github/README.md)。
+GitHub 发布构建的维护说明见 [发布流程](.github/RELEASING.md)。
 
 ## 项目结构
 
