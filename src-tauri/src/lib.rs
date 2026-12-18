@@ -72,7 +72,7 @@ fn lock_store(context: &AppContext) -> Result<std::sync::MutexGuard<'_, Store>, 
 #[tauri::command]
 fn get_app_state(context: tauri::State<'_, AppContext>) -> Result<AppState, String> {
     let profiles = lock_store(&context)?
-        .list_active_profiles()
+        .list_selectable_profiles()
         .map_err(String::from)?;
     let app_server_path = profiles
         .iter()
@@ -144,6 +144,15 @@ async fn provider_switch(
     let data_dir = context.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(&data_dir).map_err(String::from)?;
+        let profile = store.get_profile(&profile_id).map_err(String::from)?;
+        if profile.discovery_state == "pending" {
+            let home = discovery::initial_home()?.ok_or("未检测到 ChatGPT 客户端，请重新检测")?;
+            if discovery::normalized_path_key(&home)
+                != discovery::normalized_path_key(&profile.home_path())
+            {
+                return Err("当前配置目录已变化，请重新检测后再使用".into());
+            }
+        }
         provider_config::switch(&data_dir, &store, &profile_id, &provider_id).map_err(String::from)
     })
     .await
@@ -185,37 +194,68 @@ async fn provider_workspace(
     let data_dir = context.data_dir.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::open(&data_dir).map_err(String::from)?;
+        let mut profile = profile;
+        let configured = prepare_workspace(&store, &mut profile)?;
+        let pending = profile.discovery_state == "pending";
         let mut session_cache = cache
             .lock()
             .map_err(|_| "provider scan cache lock is unavailable".to_string())?
             .remove(&profile_id)
             .unwrap_or_default();
-        let snapshots = sessions::scan_profile_incremental(&profile, &mut session_cache);
+        let snapshots = if pending {
+            Ok(Vec::new())
+        } else {
+            sessions::scan_profile_incremental(&profile, &mut session_cache)
+        };
         cache
             .lock()
             .map_err(|_| "provider scan cache lock is unavailable".to_string())?
             .insert(profile_id, session_cache);
         let snapshots = snapshots.map_err(String::from)?;
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let mappings = replication::reconcile_archived_mappings(&store, &profile.id, &snapshots)
-            .map_err(String::from)?;
+        let mappings = if pending {
+            Vec::new()
+        } else {
+            replication::reconcile_archived_mappings(&store, &profile.id, &snapshots)
+                .map_err(String::from)?
+        };
         let scan = replication::provider_scan_from_snapshots(&profile, &mappings, snapshots)
             .map_err(String::from)?;
         let mut workspace = scan.workspace(provider_id.as_deref());
-        let configured = store
-            .list_provider_configs(&profile.id)
-            .map_err(String::from)?
-            .into_iter()
-            .map(|value| value.provider_id)
-            .collect::<HashSet<_>>();
         for bucket in &mut workspace.provider_buckets {
-            bucket.configured = bucket.provider_id.eq_ignore_ascii_case("openai")
-                || configured.contains(&bucket.provider_id);
+            bucket.configured |= configured.contains(&bucket.provider_id);
         }
         Ok(workspace)
     })
     .await
     .map_err(|error| format!("provider scan task failed: {error}"))?
+}
+
+// Include saved drafts on every refresh, even before Codex has created any sessions.
+fn prepare_workspace(
+    store: &Store,
+    profile: &mut models::Profile,
+) -> Result<HashSet<String>, String> {
+    let home = profile.home_path();
+    discovery::check_home_path(&home)?;
+    let configured = store
+        .list_provider_configs(&profile.id)
+        .map_err(String::from)?
+        .into_iter()
+        .map(|row| row.provider_id)
+        .collect::<HashSet<_>>();
+    let disk = discovery::describe_home(home.clone(), "当前配置");
+    profile.providers = disk.providers;
+    for id in configured.iter().map(String::as_str) {
+        if !profile.providers.iter().any(|entry| entry.id == id) {
+            profile.providers.push(models::DiscoveredProvider {
+                id: id.into(),
+                source_file: home.join("config.toml").to_string_lossy().into_owned(),
+                active: false,
+            });
+        }
+    }
+    Ok(configured)
 }
 
 #[tauri::command]
@@ -326,6 +366,7 @@ async fn replication_execute(
     profile_id: String,
     source_thread_ids: Vec<String>,
     force_close_client: bool,
+    expected_target_provider: Option<String>,
     request_id: String,
 ) -> Result<ReplicationResult, String> {
     let data_dir = context.data_dir.clone();
@@ -342,6 +383,7 @@ async fn replication_execute(
             &source_thread_ids,
             force_close_client,
             &request_id,
+            expected_target_provider.as_deref(),
             &report,
         )
         .map_err(String::from)
@@ -460,6 +502,51 @@ fn discover_and_register(
 ) -> Result<DiscoveryReport, String> {
     let current = store.list_profiles().map_err(String::from)?;
     let scan = discovery::discover(&current);
+    register_discovery(data_dir, store, current, scan, discovery::initial_home)
+}
+
+fn register_discovery(
+    data_dir: &Path,
+    store: &Store,
+    current: Vec<models::Profile>,
+    mut scan: discovery::DiscoveryScan,
+    initial_home: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> Result<DiscoveryReport, String> {
+    // Keep trusted, already registered homes when only the config files exist.
+    // Never use this weaker test for arbitrary sibling or managed directories.
+    let found = scan
+        .instances
+        .iter()
+        .map(|i| discovery::normalized_path_key(&i.home))
+        .collect::<HashSet<_>>();
+    for profile in &current {
+        let home = profile.home_path();
+        if found.contains(&discovery::normalized_path_key(&home))
+            || !home.is_dir()
+            || profile.discovery_state != "active"
+            || discovery::check_home_path(&home).is_err()
+        {
+            continue;
+        }
+        if discovery::is_codex_config(&home.join("config.toml"))
+            || !store
+                .list_provider_configs(&profile.id)
+                .map_err(String::from)?
+                .is_empty()
+        {
+            scan.instances
+                .push(discovery::describe_home(home, "已登记实例"));
+        }
+    }
+    let mut pending = false;
+    if scan.instances.is_empty() {
+        if let Some(home) = initial_home()? {
+            discovery::check_home_path(&home)?;
+            pending = !discovery::is_codex_config(&home.join("config.toml"));
+            scan.instances
+                .push(discovery::describe_home(home, "ChatGPT 配置目录"));
+        }
+    }
     let discovered_count = scan.instances.len();
     let mut by_path = current
         .iter()
@@ -479,16 +566,23 @@ fn discover_and_register(
     for instance in scan.instances {
         let key = discovery::normalized_path_key(&instance.home);
         seen_paths.insert(key.clone());
+        let mut refreshed = profiles::from_discovery(instance);
+        if pending {
+            refreshed.discovery_state = "pending".into();
+            refreshed.last_seen_at = None;
+        }
         if let Some(existing) = by_path.get(&key) {
-            let mut refreshed = profiles::from_discovery(instance);
             refreshed.id = existing.id.clone();
             refreshed.name = existing.name.clone();
             refreshed.created_at = existing.created_at.clone();
             if refreshed.discovery_source == "已登记实例" {
                 refreshed.discovery_source = existing.discovery_source.clone();
             }
-            let provider_is_configured = refreshed.providers.iter().any(|provider| {
-                provider.active && std::path::Path::new(&provider.source_file).is_file()
+            let provider_is_configured = discovery::read_toml(
+                &refreshed.home_path().join("config.toml"),
+            )
+            .is_some_and(|config| {
+                config.get("model_provider").is_some() || config.get("profile").is_some()
             });
             if !provider_is_configured {
                 refreshed.provider_id = existing.provider_id.clone();
@@ -504,26 +598,13 @@ fn discover_and_register(
                     .filter(|path| process::is_restartable_client_path(path))
                     .map(str::to_string);
             }
-            provider_config::ensure_required_main_config(
-                data_dir,
-                &refreshed.id,
-                &refreshed.home_path(),
-            )
-            .map_err(String::from)?;
             store
                 .refresh_discovered_profile(&refreshed)
                 .map_err(String::from)?;
             refreshed_count += 1;
         } else {
-            let profile = profiles::from_discovery(instance);
-            provider_config::ensure_required_main_config(
-                data_dir,
-                &profile.id,
-                &profile.home_path(),
-            )
-            .map_err(String::from)?;
-            store.insert_profile(&profile).map_err(String::from)?;
-            by_path.insert(key, profile);
+            store.insert_profile(&refreshed).map_err(String::from)?;
+            by_path.insert(key, refreshed);
             added_count += 1;
         }
     }
@@ -531,6 +612,15 @@ fn discover_and_register(
     for profile in &current {
         let key = discovery::normalized_path_key(&profile.home_path());
         if seen_paths.contains(&key) {
+            continue;
+        }
+        if profile.discovery_state == "pending"
+            || discovery::check_home_path(&profile.home_path()).is_err()
+        {
+            store
+                .mark_profile_unavailable(&profile.id, "配置目录不可用，请重新检测", &checked_at)
+                .map_err(String::from)?;
+            unavailable_count += 1;
             continue;
         }
         match discovery::validate_codex_home(&profile.home_path()) {
@@ -576,7 +666,7 @@ fn discover_and_register(
         refreshed_count,
         removed_count,
         unavailable_count,
-        profiles: store.list_active_profiles().map_err(String::from)?,
+        profiles: store.list_selectable_profiles().map_err(String::from)?,
     })
 }
 
@@ -735,4 +825,121 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    fn scan(data: &Path, store: &Store, fallback: Option<&Path>) -> Vec<models::Profile> {
+        register_discovery(
+            data,
+            store,
+            store.list_profiles().unwrap(),
+            discovery::DiscoveryScan {
+                candidates_scanned: 0,
+                instances: Vec::new(),
+            },
+            || Ok(fallback.map(Path::to_path_buf)),
+        )
+        .unwrap()
+        .profiles
+    }
+
+    #[test]
+    fn first_use_can_apply_official_without_any_login_or_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let home = data.join("new").join(".codex");
+        let store = Store::open(data).unwrap();
+        let mut profile = scan(data, &store, Some(&home)).pop().unwrap();
+        for first_use in [true, false] {
+            prepare_workspace(&store, &mut profile).unwrap();
+            let workspace = replication::provider_scan_from_snapshots(&profile, &[], Vec::new())
+                .unwrap()
+                .workspace(None);
+            assert_eq!(workspace.provider_buckets.len(), 1);
+            let official = &workspace.provider_buckets[0];
+            assert_eq!(official.provider_id, "openai");
+            assert!(official.configured);
+            assert_eq!(official.is_current, !first_use);
+            let view = provider_config::read(data, &store, &profile.id, "openai").unwrap();
+            assert_eq!(view.auth_kind, "missing");
+            assert_eq!(view.official_auth_snapshot_status, "missing");
+            assert!(view.can_switch);
+            assert_eq!(home.exists(), !first_use);
+
+            provider_config::switch(data, &store, &profile.id, "openai").unwrap();
+            let config = fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .parse::<toml::Value>()
+                .unwrap();
+            assert_eq!(config["model_provider"].as_str(), Some("openai"));
+            assert!(!home.join("auth.json").exists());
+            profile = store.get_profile(&profile.id).unwrap();
+            assert_eq!(profile.discovery_state, "active");
+        }
+    }
+
+    #[test]
+    fn first_use_and_restarts_preserve_the_directory_and_database_only_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let home = data.join("new").join(".codex");
+        let store = Store::open(data).unwrap();
+        assert!(scan(data, &store, None).is_empty());
+        let pending = scan(data, &store, Some(&home)).pop().unwrap();
+        assert_eq!(pending.discovery_state, "pending");
+        for id in ["relay", "draft"] {
+            provider_config::save(
+                data,
+                &store,
+                ProviderConfigInput {
+                    profile_id: pending.id.clone(),
+                    provider_id: id.into(),
+                    base_url: Some("https://example.invalid/v1".into()),
+                    api_key: Some("test-only-key".into()),
+                    template: None,
+                },
+            )
+            .unwrap();
+        }
+        drop(store);
+        let store = Store::open(data).unwrap();
+        let mut reloaded = scan(data, &store, Some(&home)).pop().unwrap();
+        assert_eq!(reloaded.id, pending.id);
+        assert_eq!(prepare_workspace(&store, &mut reloaded).unwrap().len(), 2);
+        provider_config::poll_official_snapshots(data).unwrap();
+        assert!(!home.exists());
+        provider_config::switch(data, &store, &pending.id, "relay").unwrap();
+        assert!(home.join("config.toml").is_file() && home.join("auth.json").is_file());
+        assert!(!fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .contains("draft"));
+        let mut active = scan(data, &store, None).pop().unwrap();
+        assert_eq!(active.discovery_state, "active");
+        assert_eq!(active.id, pending.id);
+        assert_eq!(active.provider_id, "relay");
+        let configured = prepare_workspace(&store, &mut active).unwrap();
+        assert!(configured.contains("draft"));
+        let workspace = replication::provider_scan_from_snapshots(&active, &[], Vec::new())
+            .unwrap()
+            .workspace(None);
+        assert!(workspace
+            .provider_buckets
+            .iter()
+            .any(|bucket| bucket.provider_id == "draft" && !bucket.is_current));
+        assert_eq!(workspace.provider_buckets[0].provider_id, "openai");
+        assert!(workspace.provider_buckets[0].configured);
+        assert!(!workspace.provider_buckets[0].is_current);
+        fs::remove_file(home.join("config.toml")).unwrap();
+        let repairable = scan(data, &store, None).pop().unwrap();
+        assert_eq!(repairable.provider_id, "relay");
+        assert!(
+            provider_config::read(data, &store, &repairable.id, "relay")
+                .unwrap()
+                .has_pending_changes
+        );
+        assert!(!home.join("config.toml").exists());
+    }
 }

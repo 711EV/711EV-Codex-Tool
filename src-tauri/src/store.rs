@@ -270,6 +270,14 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
+    pub fn list_selectable_profiles(&self) -> AppResult<Vec<Profile>> {
+        Ok(self
+            .list_profiles()?
+            .into_iter()
+            .filter(|profile| matches!(profile.discovery_state.as_str(), "active" | "pending"))
+            .collect())
+    }
+
     pub fn list_active_profiles(&self) -> AppResult<Vec<Profile>> {
         let mut statement = self.connection.prepare(
             "SELECT id, name, kind, codex_home, provider_id, app_path,
@@ -501,14 +509,6 @@ impl Store {
                 value.created_at,
                 value.updated_at,
             ],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_provider_config(&self, profile_id: &str, provider_id: &str) -> AppResult<()> {
-        self.connection.execute(
-            "DELETE FROM provider_configurations WHERE profile_id = ?1 AND provider_id = ?2",
-            params![profile_id, provider_id],
         )?;
         Ok(())
     }

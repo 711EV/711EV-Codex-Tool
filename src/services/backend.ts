@@ -16,7 +16,6 @@ import type {
   ProviderSessionRecord,
   ProviderWorkspaceSnapshot,
   ReplicaMapping,
-  ReplicationPreview,
   ReplicationProgress,
   ReplicationResult,
   SessionRecord,
@@ -455,76 +454,6 @@ export const backend = {
       profileId,
       providerId,
       threadIds,
-      forceCloseClient,
-    });
-  },
-
-  async replicationPreview(
-    profileId: string,
-    sourceThreadIds: string[],
-  ): Promise<ReplicationPreview> {
-    if (!isTauri()) {
-      const selected = demoProviderSessions.filter((session) =>
-        sourceThreadIds.includes(session.threadId),
-      );
-      const items = selected.map((session) => ({
-        threadId: session.threadId,
-        title: session.title,
-        sourceProviderId: session.providerId,
-        action: session.eligibility === "eligible" ? "create_replica" as const : "skip_already_replicated" as const,
-        reason: session.eligibilityReason,
-        sourceSha256: session.sha256,
-        replicaThreadId: session.replicaThreadId,
-        sizeBytes: session.sizeBytes,
-      }));
-      return {
-        profileId,
-        targetProviderId: "custom",
-        items,
-        createCount: items.filter((item) => item.action === "create_replica").length,
-        skipCount: items.filter((item) => item.action === "skip_already_replicated").length,
-        invalidCount: 0,
-        estimatedBytes: items
-          .filter((item) => item.action === "create_replica")
-          .reduce((sum, item) => sum + item.sizeBytes, 0),
-      };
-    }
-    return invoke<ReplicationPreview>("replication_preview", {
-      profileId,
-      sourceThreadIds,
-    });
-  },
-
-  async replicationExecute(
-    profileId: string,
-    sourceThreadIds: string[],
-    requestId: string,
-    forceCloseClient = false,
-  ): Promise<ReplicationResult> {
-    if (!isTauri()) {
-      const preview = await this.replicationPreview(profileId, sourceThreadIds);
-      return {
-        jobId: "demo-job",
-        targetProviderId: preview.targetProviderId,
-        created: preview.items
-          .filter((item) => item.action === "create_replica")
-          .map((item) => ({
-            sourceThreadId: item.threadId,
-            replicaThreadId: `${item.threadId}-copy`,
-            title: item.title,
-            status: "verified",
-            message: "已创建新会话并通过当前 Provider 验证",
-          })),
-        skipped: [],
-        failed: [],
-        clientRestarted: false,
-        warning: null,
-      };
-    }
-    return invoke<ReplicationResult>("replication_execute", {
-      profileId,
-      sourceThreadIds,
-      requestId,
       forceCloseClient,
     });
   },

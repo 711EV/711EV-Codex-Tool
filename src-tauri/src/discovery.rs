@@ -356,9 +356,55 @@ fn discover_candidates(candidates: Vec<Candidate>) -> DiscoveryScan {
 }
 
 fn inspect_candidate(candidate: Candidate) -> Option<DiscoveredInstance> {
-    if !is_codex_home(&candidate.path) {
+    if check_home_path(&candidate.path).is_err() || !is_codex_home(&candidate.path) {
         return None;
     }
+    Some(describe_candidate(candidate))
+}
+
+pub(crate) fn initial_home() -> Result<Option<PathBuf>, String> {
+    let running = crate::process::running_codex_homes();
+    if running.is_empty() && !crate::process::installed_or_running().map_err(String::from)? {
+        return Ok(None);
+    }
+    resolve_initial_home(
+        running,
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        dirs::home_dir(),
+    )
+    .map(Some)
+}
+
+fn resolve_initial_home(
+    mut running: Vec<PathBuf>,
+    env: Option<PathBuf>,
+    user: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if running.len() > 1 {
+        return Err(
+            "检测到多个运行中的 ChatGPT 配置目录，无法确定新建位置，请关闭多余实例后重新检测"
+                .into(),
+        );
+    }
+    let home = running
+        .pop()
+        .or_else(|| env.filter(|path| !path.as_os_str().is_empty()))
+        .or_else(|| user.map(|base| base.join(".codex")))
+        .ok_or_else(|| "无法确定 Codex 配置目录".to_string())?;
+    check_home_path(&home)?;
+    Ok(home)
+}
+
+pub(crate) fn describe_home(path: PathBuf, source: &str) -> DiscoveredInstance {
+    describe_candidate(Candidate {
+        path,
+        source: source.into(),
+        name_hint: None,
+        app_path: None,
+    })
+}
+
+fn describe_candidate(candidate: Candidate) -> DiscoveredInstance {
     let home = canonical_path(&candidate.path);
     let metadata = inspect_config(&home);
     let provider_id = if metadata.active_provider.is_empty() {
@@ -386,7 +432,7 @@ fn inspect_candidate(candidate: Candidate) -> Option<DiscoveredInstance> {
                 .map(|name| format!("Codex · {name}"))
                 .unwrap_or_else(|| "Codex 本地实例".into())
         });
-    Some(DiscoveredInstance {
+    DiscoveredInstance {
         home,
         name,
         kind,
@@ -395,7 +441,69 @@ fn inspect_candidate(candidate: Candidate) -> Option<DiscoveredInstance> {
         providers: metadata.providers,
         config_profiles: metadata.config_profiles,
         app_path: candidate.app_path,
-    })
+    }
+}
+
+// 允许目录尚未创建。检查现有父目录可防止首次写入穿过链接或重解析点。
+pub(crate) fn check_home_path(home: &Path) -> Result<(), String> {
+    use std::path::Component;
+    if !home.is_absolute()
+        || home.parent().is_none()
+        || home.to_str().is_none()
+        || home
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|part| part == "..")
+        || home.components().any(|component| match component {
+            Component::ParentDir => true,
+            Component::Normal(name) => {
+                name.eq_ignore_ascii_case("claude") || name.eq_ignore_ascii_case(".claude")
+            }
+            _ => false,
+        })
+    {
+        return Err("Codex 存储路径无效，请检查 CODEX_HOME".into());
+    }
+    #[cfg(windows)]
+    if !matches!(home.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("Codex 存储目录必须是本地磁盘路径".into());
+    }
+    for path in home.ancestors() {
+        if let Some(meta) = path_metadata(path)? {
+            if !meta.is_dir() || is_link_or_reparse(&meta) {
+                return Err("Codex 存储路径包含无效目录、符号链接或重解析点".into());
+            }
+        }
+    }
+    for name in [
+        "config.toml",
+        "auth.json",
+        "AGENTS.md",
+        "session_index.jsonl",
+        ".codex-global-state.json",
+        "sessions",
+        "archived_sessions",
+        "sqlite",
+    ] {
+        if let Some(meta) = path_metadata(&home.join(name))? {
+            if is_link_or_reparse(&meta)
+                || (matches!(name, "config.toml" | "auth.json" | "AGENTS.md") && !meta.is_file())
+            {
+                return Err(format!("Codex 存储目录下的 {name} 路径不安全"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("无法检查 Codex 存储路径：{err}")),
+    }
 }
 
 fn is_codex_home(home: &Path) -> bool {
@@ -476,7 +584,7 @@ fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn is_codex_config(path: &Path) -> bool {
+pub(crate) fn is_codex_config(path: &Path) -> bool {
     let Some(value) = read_toml(path) else {
         return false;
     };
@@ -690,12 +798,16 @@ fn inspect_config(home: &Path) -> ConfigMetadata {
     }
 }
 
-fn read_toml(path: &Path) -> Option<toml::Value> {
+pub(crate) fn read_toml(path: &Path) -> Option<toml::Value> {
     let metadata = fs::metadata(path).ok()?;
     if !is_regular_file(path) || metadata.len() > MAX_CONFIG_BYTES {
         return None;
     }
-    fs::read_to_string(path).ok()?.parse().ok()
+    fs::read_to_string(path)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .parse()
+        .ok()
 }
 
 fn environment_value(entry: &OsStr, name: &str) -> Option<String> {
@@ -1003,5 +1115,26 @@ mod tests {
         }]);
         assert_eq!(scan.instances[0].provider_id, "relay");
         assert!(scan.instances[0].config_profiles[0].active);
+    }
+
+    #[test]
+    fn initial_path_is_selected_without_creating_it() {
+        let temp = TempDir::new().unwrap();
+        let user = temp.path().to_path_buf();
+        let running = user.join("process");
+        let env = user.join("env");
+        let resolve = |instances, environment| {
+            resolve_initial_home(instances, environment, Some(user.clone()))
+        };
+        assert_eq!(
+            resolve(vec![running.clone()], Some(env.clone())).unwrap(),
+            running
+        );
+        assert_eq!(resolve(Vec::new(), Some(env.clone())).unwrap(), env);
+        assert_eq!(resolve(Vec::new(), None).unwrap(), user.join(".codex"));
+        assert!(resolve(vec![running, env], None).is_err());
+        assert!(resolve(Vec::new(), Some(user.join(".claude"))).is_err());
+        assert!(resolve(Vec::new(), Some(PathBuf::from("relative"))).is_err());
+        assert_eq!(fs::read_dir(user).unwrap().count(), 0);
     }
 }

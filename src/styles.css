@@ -1775,21 +1775,6 @@ select:focus,
   grid-column: 1 / -1;
 }
 
-.provider-secret-control {
-  position: relative;
-  display: block;
-  min-width: 0;
-}
-
-.provider-secret-control input {
-  padding-right: 42px;
-}
-
-.provider-secret-control input::-ms-reveal,
-.provider-secret-control input::-ms-clear {
-  display: none;
-}
-
 .provider-secret-toggle {
   position: absolute;
   top: 3px;
@@ -3004,7 +2989,7 @@ select:focus,
 .provider-stat strong { max-width: 100%; overflow: hidden; color: var(--text-secondary); font-size: 10px; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .provider-card-stats .provider-stat span, .provider-card-stats .provider-stat strong { max-width: 100%; white-space: nowrap; text-align: center; }
 .provider-card-actions { justify-content: flex-end; }
-.card-action-button, .add-provider-button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 5px 6px; color: var(--text-tertiary); background: transparent; border: 1px solid var(--border); border-radius: 6px; font-size: 10px; cursor: pointer; }
+.card-action-button, .add-provider-button { display: inline-flex; text-decoration: none; align-items: center; justify-content: center; gap: 4px; padding: 5px 6px; color: var(--text-tertiary); background: transparent; border: 1px solid var(--border); border-radius: 6px; font-size: 10px; cursor: pointer; }
 .card-action-button:hover:not(:disabled), .add-provider-button:hover { color: var(--text-primary); border-color: var(--accent); }
 .card-action-button:disabled { opacity: .5; cursor: not-allowed; }
 .add-provider-button { width: 100%; min-height: 34px; flex: 0 0 auto; color: var(--accent); border-style: dashed; }
@@ -3017,43 +3002,36 @@ select:focus,
 .app-footer button.image-mcp-repair { color: var(--danger); }
 .modal-backdrop { z-index: 1000; align-items: center; padding: 10px; place-items: center; }
 .modal-backdrop.high-priority { z-index: 1100; }
-.provider-config-modal, .recovery-modal { width: min(390px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow: auto; }
+.provider-config-modal, .cleanup-modal { width: min(390px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow: auto; }
 .provider-config-fields { display: grid; gap: 12px; padding: 0 18px 16px; }
+.provider-config-fields .provider-key-field,
 .provider-config-fields label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 11px; font-weight: 650; }
 .provider-config-fields input { width: 100%; min-height: 34px; padding: 7px 9px; color: var(--text-primary); background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; outline: 0; font-size: 12px; }
 .provider-config-fields input:focus { border-color: var(--accent-border); }
-.provider-config-fields .secret-field { position: relative; width: 100%; }
+.provider-config-fields .secret-field { position: relative; width: 100%; min-width: 0; }
 .provider-config-fields .secret-field input { width: 100%; min-width: 0; padding-right: 38px; }
-.provider-config-fields .secret-field button { position: absolute; top: 3px; right: 4px; display: inline-flex; width: 28px; height: 28px; min-width: 28px; align-items: center; justify-content: center; padding: 0; color: var(--text-tertiary); background: transparent; border: 0; border-radius: 5px; cursor: pointer; }
+.provider-config-fields .secret-field input::-ms-reveal,
+.provider-config-fields .secret-field input::-ms-clear { display: none; }
+.provider-config-fields .secret-field button { position: absolute; top: 50%; transform: translateY(-50%); right: 4px; display: inline-flex; width: 28px; height: 28px; min-width: 28px; align-items: center; justify-content: center; padding: 0; color: var(--text-tertiary); background: transparent; border: 0; border-radius: 5px; cursor: pointer; }
 .provider-config-fields .secret-field button:hover { color: var(--text-primary); background: var(--surface-hover); }
 .provider-template-option { display: flex; align-items: center; justify-content: space-between; margin: 0 18px 12px; padding: 9px 10px; color: var(--text-secondary); background: var(--surface-muted); border-radius: 6px; font-size: 11px; }
 .provider-toggle-switch { position: relative; width: 34px; height: 20px; padding: 0; background: var(--surface-strong); border: 1px solid var(--border); border-radius: 999px; cursor: pointer; }
 .provider-toggle-switch span { position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; background: var(--text-tertiary); border-radius: 50%; transition: transform 160ms ease, background 160ms ease; }
 .provider-toggle-switch.active { background: var(--accent-soft); border-color: var(--accent-border); }
 .provider-toggle-switch.active span { background: var(--accent); transform: translateX(14px); }
-.recovery-list { display: flex; max-height: 470px; flex-direction: column; gap: 10px; overflow-y: auto; }
-.recovery-group h3 { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 5px; color: var(--text-secondary); font-size: 12px; }
-.recovery-group h3 small { color: var(--text-tertiary); font-size: 10px; font-weight: 400; }
-.recovery-group-heading { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 6px; overflow: hidden; }
-.recovery-group-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.recovery-group-heading small { flex: 0 0 auto; }
-.recovery-group-toggle { display: inline-flex; width: 24px; height: 24px; flex: 0 0 24px; align-items: center; justify-content: center; padding: 0; color: var(--text-tertiary); background: transparent; border: 0; border-radius: 5px; cursor: pointer; }
-.recovery-group-toggle:hover { color: var(--text-primary); background: var(--surface-hover); }
-.recovery-group-toggle svg { transition: transform 160ms ease; }
-.recovery-group-toggle.is-collapsed svg { transform: rotate(-90deg); }
-.recovery-row { display: flex; min-height: 38px; align-items: center; gap: 6px; padding: 6px; color: var(--text-secondary); border-radius: 6px; font-size: 10px; }
-.recovery-row:hover:not(.disabled) { background: var(--surface-hover); }
-.recovery-row.disabled { cursor: default; opacity: 1; }
-.recovery-row.disabled > input,
-.recovery-row.disabled > .action-badge,
-.recovery-row.disabled > .recovery-size,
-.recovery-row.disabled .recovery-value-tooltip > strong,
-.recovery-row.disabled .recovery-value-tooltip > small { opacity: .5; }
-.recovery-title { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 2px; }
-.recovery-title strong { overflow: hidden; color: var(--text-primary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.recovery-title small { display: flex; align-items: center; gap: 3px; overflow: hidden; color: var(--text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
-.recovery-actions { flex-wrap: wrap; }
-.recovery-actions .spacer { flex: 1 1 auto; }
+.cleanup-list { display: flex; max-height: 470px; flex-direction: column; gap: 10px; overflow-y: auto; }
+.cleanup-group h3 { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 5px; color: var(--text-secondary); font-size: 12px; }
+.cleanup-group h3 small { color: var(--text-tertiary); font-size: 10px; font-weight: 400; }
+.cleanup-group-heading { display: flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 6px; overflow: hidden; }
+.cleanup-group-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-group-heading small { flex: 0 0 auto; }
+.cleanup-row { display: flex; min-height: 38px; align-items: center; gap: 6px; padding: 6px; color: var(--text-secondary); border-radius: 6px; font-size: 10px; }
+.cleanup-row:hover { background: var(--surface-hover); }
+.cleanup-title { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 2px; }
+.cleanup-title strong { overflow: hidden; color: var(--text-primary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-title small { display: flex; align-items: center; gap: 3px; overflow: hidden; color: var(--text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-actions { flex-wrap: wrap; }
+.cleanup-actions .spacer { flex: 1 1 auto; }
 .force-close-warning { display: flex; gap: 8px; padding: 10px; color: var(--text-secondary); background: var(--warning-soft); border-radius: 6px; font-size: 12px; line-height: 1.5; }
 .app-tooltip-trigger { position: relative; outline: none; }
 .app-tooltip-popup { position: absolute; z-index: 200; bottom: calc(100% + 9px); width: max-content; max-width: min(230px, calc(100vw - 28px)); color: rgba(0,0,0,.88); background: #f0f0f0; border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,.42); opacity: 0; pointer-events: none; visibility: hidden; transform: translate3d(0,3px,0) scale(.96); transform-origin: 50% 100%; transition: opacity 160ms cubic-bezier(.4,0,.2,1), transform 160ms cubic-bezier(.4,0,.2,1), visibility 0s linear 160ms; will-change: opacity, transform; }
@@ -3130,20 +3108,20 @@ select:focus,
 .provider-card-meta .provider-stat:last-child { border-bottom: 0; }
 .provider-card-meta .provider-stat strong { text-align: right; }
 
-/* Recovery rows keep status and size in stable columns while long titles and
+/* Cleanup rows keep status and size in stable columns while long titles and
    paths remain compact; their title attributes expose the complete value. */
-.recovery-list { padding: 0 18px 12px; }
-.recovery-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 58px 54px; gap: 8px; padding: 7px 6px; }
-.recovery-row > input { width: 14px; height: 14px; margin: 0; }
-.recovery-title { min-width: 0; overflow: visible; }
-.recovery-value-tooltip { display: block; position: relative; min-width: 0; max-width: 100%; overflow: visible; outline: none; }
-.recovery-value-tooltip > strong,
-.recovery-value-tooltip > small { display: flex; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.recovery-value-tooltip > strong { display: block; }
-.recovery-value-tooltip > small { display: block; line-height: 1.3; }
-.recovery-value-tooltip > small > svg { display: inline-block; margin-right: 3px; vertical-align: -2px; }
-.recovery-row > .action-badge { width: 58px; justify-self: end; justify-content: center; overflow: hidden; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
-.recovery-size { width: 54px; overflow: hidden; color: var(--text-tertiary); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-list { padding: 0 18px 12px; }
+.cleanup-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 58px 54px; gap: 8px; padding: 7px 6px; }
+.cleanup-row > input { width: 14px; height: 14px; margin: 0; }
+.cleanup-title { min-width: 0; overflow: visible; }
+.cleanup-value-tooltip { display: block; position: relative; min-width: 0; max-width: 100%; overflow: visible; outline: none; }
+.cleanup-value-tooltip > strong,
+.cleanup-value-tooltip > small { display: flex; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-value-tooltip > strong { display: block; }
+.cleanup-value-tooltip > small { display: block; line-height: 1.3; }
+.cleanup-value-tooltip > small > svg { display: inline-block; margin-right: 3px; vertical-align: -2px; }
+.cleanup-row > .action-badge { width: 58px; justify-self: end; justify-content: center; overflow: hidden; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.cleanup-size { width: 54px; overflow: hidden; color: var(--text-tertiary); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Provider usage states use distinct semantic colors: pink for an available
    relay, green for the active provider, and amber when configuration is absent. */
@@ -3204,9 +3182,9 @@ select:focus,
 .provider-card-stats .provider-stat + .provider-stat { border-left: 0; }
 .provider-card-stats .provider-stat + .provider-stat::before { position: absolute; top: 50%; left: 0; width: 1px; height: calc(100% - 12px); background: var(--border); content: ""; transform: translateY(-50%); }
 .provider-card-actions { height: 46px; min-height: 46px; padding: 0; align-items: center; }
-.recovery-actions { flex-wrap: nowrap; gap: 4px; }
-.recovery-actions > button { height: 32px; min-height: 32px; min-width: 0; flex: 0 1 auto; gap: 5px; padding: 0 8px; font-size: 11px; }
-.recovery-actions .spacer { min-width: 0; flex: 1 1 auto; }
+.cleanup-actions { flex-wrap: nowrap; gap: 4px; }
+.cleanup-actions > button { height: 32px; min-height: 32px; min-width: 0; flex: 0 1 auto; gap: 5px; padding: 0 8px; font-size: 11px; }
+.cleanup-actions .spacer { min-width: 0; flex: 1 1 auto; }
 /* Last-pass overrides keep the toolbar flush with the provider list and the
    footer at a stable height after all legacy responsive rules. */
 .app-content { gap: 0; padding-bottom: 0; }

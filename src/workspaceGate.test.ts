@@ -70,6 +70,159 @@ describe("workspace initialization gate", () => {
     expect(wrapper.find('[data-testid="add-provider"]').exists()).toBe(true);
   });
 
+  it("lets a pending profile apply a saved relay and only then enables session controls", async () => {
+    const pending = { ...profiles[0], discoveryState: "pending" as const, codexHome: "D:/new/.codex" };
+    vi.mocked(backend.discoverProfiles).mockResolvedValue(report([pending]));
+    const getWorkspace = backend.providerWorkspace.bind(backend);
+    let applied = false;
+    vi.spyOn(backend, "providerWorkspace").mockImplementation(async (profileId, providerId) => {
+      const snapshot = await getWorkspace(profileId, providerId);
+      return { ...snapshot, providerBuckets: snapshot.providerBuckets.map((item) => ({
+        ...item, isCurrent: applied && item.providerId === "custom",
+      })) };
+    });
+    const apply = vi.spyOn(backend, "providerSwitch").mockImplementation(async (profileId, providerId) => {
+      applied = true;
+      return { profileId, providerId, configFile: "config.toml", authFile: "auth.json", restarted: false, warning: null };
+    });
+    const { wrapper, workspace } = await mountApp();
+    expect(wrapper.text()).toContain("待创建");
+    expect(wrapper.find('[data-testid="add-provider"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain("会话清理");
+    expect(apply).not.toHaveBeenCalled();
+    const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
+    await relay.get(".provider-use-button").trigger("click");
+    await vi.waitFor(() => expect(workspace.activeProfile?.discoveryState).toBe("active"), { timeout: 3000 });
+    expect(apply).toHaveBeenCalledWith(pending.id, "custom");
+    expect(wrapper.text()).toContain("正在使用");
+    expect(wrapper.text()).toContain("会话清理");
+  });
+
+  it("makes an edited current provider directly applicable, then clears the pending state", async () => {
+    const read = backend.providerConfigRead.bind(backend);
+    let pending = false;
+    vi.spyOn(backend, "providerConfigRead").mockImplementation(async (profileId, providerId) => ({
+      ...await read(profileId, providerId),
+      hasPendingChanges: pending && providerId === "custom",
+    }));
+    vi.mocked(backend.providerConfigSave).mockImplementation(async (input) => {
+      pending = true;
+      return backend.providerConfigRead(input.profileId, input.providerId);
+    });
+    const apply = vi.spyOn(backend, "providerSwitch").mockImplementation(async (profileId, providerId) => {
+      pending = false;
+      return { profileId, providerId, configFile: "config.toml", authFile: "auth.json", restarted: false, warning: null };
+    });
+    const { wrapper } = await mountApp();
+    const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
+    const button = () => relay.get(".provider-use-button");
+    expect(button().attributes("disabled")).toBeDefined();
+    await relay.get('[aria-label="修改供应商配置"]').trigger("click");
+    await flushPromises();
+    await wrapper.findAll(".provider-config-modal input")[2].setValue("temporary-key");
+    await wrapper.get(".provider-config-modal .primary-button").trigger("click");
+    await flushPromises();
+    expect(apply).not.toHaveBeenCalled();
+    expect(button().text()).toBe("应用更改");
+    await button().trigger("click");
+    await vi.waitFor(() => expect(button().text()).toBe("正在使用"), { timeout: 3000 });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(button().attributes("disabled")).toBeDefined();
+  });
+
+  it("uses the desktop opener for the guide and reports failure without changing the workspace", async () => {
+    const apply = vi.spyOn(backend, "providerSwitch");
+    const { wrapper } = await mountApp();
+    vi.mocked(tauri.isTauri).mockReturnValue(true);
+    vi.mocked(openUrl).mockRejectedValueOnce(new Error("无法启动浏览器"));
+    await wrapper.get('[aria-label="会话恢复"]').trigger("click");
+    await flushPromises();
+    expect(openUrl).toHaveBeenCalledTimes(1);
+    expect(openUrl).toHaveBeenCalledWith("https://docs.711ev.com/chatgpt-faq/faq/restore-chats.html");
+    expect(wrapper.get(".app-message--danger").text()).toBe("恢复会话教程打开失败，请重试");
+    expect(wrapper.find(".modal-dialog").exists()).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("moves the guide when a single card refresh detects a change of current provider", async () => {
+    const snapshot = backend.providerWorkspace.bind(backend);
+    const { wrapper } = await mountApp();
+    expect(wrapper.get(".provider-card--current").text()).toContain("custom");
+    vi.spyOn(backend, "providerWorkspace").mockImplementation(async (profileId, providerId) => {
+      const data = await snapshot(profileId, providerId);
+      return { ...data, providerBuckets: data.providerBuckets.map((item) => ({
+        ...item, isCurrent: item.providerId === "openai",
+      })) };
+    });
+    await wrapper.get('.provider-card [aria-label="刷新当前供应商信息"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll(".provider-card--current")).toHaveLength(1);
+    expect(wrapper.findAll(".provider-card a")).toHaveLength(1);
+    expect(wrapper.get(".provider-card--current").text()).toContain("官方账号");
+    expect(wrapper.get(".provider-card--current a").text()).toBe("会话恢复");
+  });
+
+  it.each(["missing", "available"])("allows reapplying a signed-out official account (backup %s)", async (backup) => {
+    const profile: Profile = backup === "missing"
+      ? { ...profiles[0], discoveryState: "pending", providerId: "openai" }
+      : { ...profiles[0], discoveryState: "active", providerId: "custom" };
+    vi.mocked(backend.discoverProfiles).mockResolvedValue(report([profile]));
+    const read = backend.providerConfigRead.bind(backend);
+    const snapshot = backend.providerWorkspace.bind(backend);
+    let applied = false;
+    let loggedIn = false;
+    let snapshotStatus = "missing";
+    vi.spyOn(backend, "providerWorkspace").mockImplementation(async (profileId, providerId) => {
+      const data = await snapshot(profileId, providerId);
+      const providerBuckets = data.providerBuckets
+        .filter((item) => item.providerId === "openai" || (backup === "available" && item.providerId === "custom"))
+        .map((item) => ({ ...item, isCurrent: item.providerId === "openai" ? applied : !applied }));
+      return { providerBuckets, selectedProviderId: "openai", providerSessions: [] };
+    });
+    vi.spyOn(backend, "providerConfigRead").mockImplementation(async (profileId, providerId) => ({
+      ...await read(profileId, providerId),
+      authKind: loggedIn ? "oauth" : "missing",
+      officialAuthSnapshotStatus: snapshotStatus,
+    }));
+    const apply = vi.spyOn(backend, "providerSwitch").mockImplementation(async (profileId, providerId) => {
+      loggedIn = snapshotStatus === "available";
+      applied = true;
+      return { profileId, providerId, configFile: "config.toml", authFile: "auth.json", restarted: false, warning: null };
+    });
+    const { wrapper } = await mountApp();
+    const card = wrapper.get(".provider-card");
+    const button = card.get(".provider-use-button");
+    expect(card.text()).toContain("未认证");
+    expect(button.text()).toBe("立即使用");
+    await button.trigger("click");
+    await vi.waitFor(() => expect(wrapper.text()).toContain("是否重启 ChatGPT"), { timeout: 3000 });
+    await wrapper.get(".modal-dialog .secondary-button").trigger("click");
+    snapshotStatus = backup;
+    await card.get('[aria-label="刷新当前供应商信息"]').trigger("click");
+    await flushPromises();
+    expect(card.text()).toContain("未认证");
+    expect(button.text()).toBe("重新应用");
+    expect(wrapper.findAll(".provider-card a")).toHaveLength(1);
+    expect(card.get("a").text()).toBe("会话恢复");
+    await button.trigger("click");
+    await vi.waitFor(() => expect(wrapper.text()).toContain("是否重启 ChatGPT"), { timeout: 3000 });
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith(profile.id, "openai");
+    expect(button.text()).toBe(backup === "available" ? "正在使用" : "重新应用");
+    await wrapper.get(".modal-dialog .secondary-button").trigger("click");
+    loggedIn = true;
+    await card.get('[aria-label="刷新当前供应商信息"]').trigger("click");
+    await flushPromises();
+    expect(card.text()).toContain("已认证");
+    expect(button.text()).toBe("正在使用");
+    expect(button.attributes("disabled")).toBeDefined();
+    loggedIn = false;
+    await wrapper.get('[data-testid="rediscover-providers"]').trigger("click");
+    await flushPromises();
+    expect(card.text()).toContain("未认证");
+    expect(button.text()).toBe("重新应用");
+  });
+
   it.each(["missing", "unavailable"])("blocks %s directories without exposing content controls", async (scenario) => {
     vi.mocked(backend.discoverProfiles).mockResolvedValue(report(scenario === "missing" ? [] :
       profiles.map((profile) => ({ ...profile, discoveryState: "unavailable" }))));
@@ -77,7 +230,7 @@ describe("workspace initialization gate", () => {
     expect(workspace.activeProfileId).toBeNull();
     expect(wrapper.get('[data-testid="workspace-gate"]').attributes("data-state")).toBe("missing");
     expect(wrapper.text()).toContain("未检测到 ChatGPT 客户端配置");
-    expect(wrapper.text()).toContain("请先安装并启动 ChatGPT 客户端，再点击「重新检测」。");
+    expect(wrapper.text()).toContain("请先安装 ChatGPT 客户端，再点击「重新检测」。");
     expect(wrapper.find(".storage-bar").exists()).toBe(false);
     expect(wrapper.find(".provider-cards").exists()).toBe(false);
     expect(wrapper.find('[data-testid="add-provider"]').exists()).toBe(false);

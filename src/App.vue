@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { Archive, Check, ChevronDown, ChevronsUpDown, CircleAlert, CircleCheck, Copy, Database, Download, Edit3, Eye, EyeOff, Folder, History, ImagePlus, Info, LoaderCircle, Plus, RefreshCw, Rocket, Server, Trash2, TriangleAlert, X } from "lucide-vue-next";
+import { Check, ChevronsUpDown, CircleAlert, CircleCheck, Database, Download, Edit3, ExternalLink, Eye, EyeOff, Folder, ImagePlus, Info, LoaderCircle, Plus, RefreshCw, Rocket, Server, Trash2, TriangleAlert } from "lucide-vue-next";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -14,7 +14,7 @@ import { backend } from "./services/backend";
 import { useImageMcp } from "./composables/useImageMcp";
 import { useWorkspaceStore } from "./stores/workspace";
 import { useMessageStore, type MessageTone } from "./stores/messages";
-import type { ApplicationUpdate, ProviderConfigInput, ProviderSessionRecord, ProviderBucket } from "./types";
+import type { ApplicationUpdate, ProviderConfigInput, ProviderConfigView, ProviderSessionRecord, ProviderBucket } from "./types";
 
 const workspace = useWorkspaceStore();
 const messages = useMessageStore();
@@ -24,7 +24,7 @@ const {
   label: imageMcpLabel, prompt: imageMcpPrompt, prepare: prepareImageMcp,
   confirm: confirmImageMcp, close: closeImageMcp, refresh: refreshImageMcp,
 } = useImageMcp(
-  computed(() => workspace.activeProfileId),
+  computed(() => workspace.activeProfile?.discoveryState === "pending" ? null : workspace.activeProfileId),
   computed(() => workspace.providerBuckets.find((provider) => provider.isCurrent)?.providerId ?? null),
   computed(() => workspace.providerConfigSwitching),
 );
@@ -34,12 +34,6 @@ const configDraft = ref<ProviderConfigInput>({ profileId: "", providerId: "", ba
 const configUse711Ev = ref(false);
 const configSaving = ref(false);
 const configKeyVisible = ref(false);
-const recoveryOpen = ref(false);
-const recoveryLoading = ref(false);
-const recoveryProviderId = ref<string | null>(null);
-const recoveryGroups = ref<Array<{ provider: string; sessions: ProviderSessionRecord[] }>>([]);
-const recoveryCollapsedProviders = ref<Record<string, boolean>>({});
-const recoverySelected = ref<string[]>([]);
 const cleanupOpen = ref(false);
 const cleanupLoading = ref(false);
 const cleanupProviderId = ref<string | null>(null);
@@ -55,7 +49,7 @@ const updateInfo = ref<ApplicationUpdate | null>(null);
 const updateOpen = ref(false);
 const updateChecking = ref(false);
 const updateInstalling = ref(false);
-const providerConfigs = ref<Record<string, { baseUrl: string | null; apiKeyMasked: string | null; authStatus: string | null; configured: boolean }>>({});
+const providerConfigs = ref<Record<string, ProviderConfigView | null>>({});
 const providerApiKeys = ref<Record<string, string>>({});
 const providerSizes = ref<Record<string, number>>({});
 const providerRefreshing = ref<Record<string, boolean>>({});
@@ -69,6 +63,7 @@ const initializingApp = computed(() => initializationState.value === "checking")
 const workspaceBlocked = computed(() => initializationState.value !== "ready" || !workspace.activeProfile);
 const gateState = computed(() => initializationState.value === "ready" ? "missing" : initializationState.value);
 const clientDownloadUrl = "https://openai.com/zh-Hans-CN/codex/";
+const restoreChatsUrl = "https://docs.711ev.com/chatgpt-faq/faq/restore-chats.html";
 let initializationInFlight = false;
 let disposed = false;
 let unlistenTrayUpdate: UnlistenFn | null = null;
@@ -90,8 +85,6 @@ function handleKeydown(event: KeyboardEvent) {
     updateOpen.value = false;
   } else if (cleanupOpen.value && !operationBusy.value) {
     cleanupOpen.value = false;
-  } else if (recoveryOpen.value && !operationBusy.value) {
-    recoveryOpen.value = false;
   } else if (configDialog.value && !configSaving.value) {
     configDialog.value = null;
   } else {
@@ -117,12 +110,13 @@ function notify(content: string, tone: MessageTone = "neutral", options?: { dura
 }
 function isOfficial(providerId: string) { return providerId.toLowerCase() === "openai"; }
 function providerDisplayName(providerId: string) { return isOfficial(providerId) ? "官方账号" : providerId; }
-function authStatusLabel(status: string | null | undefined, configured?: boolean) {
-  if (configured === false) return "未配置";
-  if (!status || status === "missing") return "未认证";
-  if (["available", "captured", "ok", "active"].includes(status.toLowerCase())) return "已认证";
-  if (["conflict", "stale"].includes(status.toLowerCase())) return "需重新认证";
-  return status;
+function authStatusLabel(provider: ProviderBucket) {
+  const config = providerConfigs.value[provider.providerId];
+  if (!config) return "未知";
+  if (provider.isCurrent && config.authKind === "oauth") return "已认证";
+  if (config.officialAuthSnapshotStatus === "conflict") return "备份异常";
+  if (!provider.isCurrent && config.officialAuthSnapshotStatus === "available") return "有备份";
+  return "未认证";
 }
 function formatBytes(value: number) {
   if (value < 1024) return `${value} B`;
@@ -164,27 +158,12 @@ async function copyTextValue(label: string, value: string | null | undefined) {
   }
 }
 function providerTotalSize(providerId: string) {
-  return providerSizes.value[providerId] ?? recoveryGroups.value.find((group) => group.provider === providerId)?.sessions.reduce((sum, item) => sum + item.sizeBytes, 0) ?? 0;
+  return providerSizes.value[providerId] ?? 0;
 }
 function statusLabel(session: ProviderSessionRecord) {
   if (session.archived) return "已归档";
   if (session.sourceKind === "internal" || session.parentThreadId) return "子会话";
   return "主会话";
-}
-function toggleRecoverySession(session: ProviderSessionRecord, provider: string) {
-  if (provider.toLowerCase() === recoveryProviderId.value?.toLowerCase() || statusLabel(session) !== "主会话") return;
-  recoverySelected.value = recoverySelected.value.includes(session.threadId)
-    ? recoverySelected.value.filter((id) => id !== session.threadId)
-    : [...recoverySelected.value, session.threadId];
-}
-function isRecoveryGroupCollapsed(provider: string) {
-  return recoveryCollapsedProviders.value[provider] === true;
-}
-function toggleRecoveryGroup(provider: string) {
-  recoveryCollapsedProviders.value = {
-    ...recoveryCollapsedProviders.value,
-    [provider]: !isRecoveryGroupCollapsed(provider),
-  };
 }
 function toggleCleanupSession(session: ProviderSessionRecord) {
   if (operationBusy.value) return;
@@ -193,10 +172,10 @@ function toggleCleanupSession(session: ProviderSessionRecord) {
     : [...cleanupSelected.value, session.threadId];
 }
 
-async function openExternal(url: string) {
+async function openExternal(url: string, failureMessage?: string) {
   try {
     if (isTauri()) await openUrl(url); else window.open(url, "_blank", "noopener,noreferrer");
-  } catch (error) { notify(`无法打开链接：${error instanceof Error ? error.message : String(error)}`, "danger"); }
+  } catch (error) { notify(failureMessage ?? `无法打开链接：${error instanceof Error ? error.message : String(error)}`, "danger"); }
 }
 async function refreshProviders(showMessage = true, requireSuccess = false) {
   if (providersRefreshing.value) return;
@@ -215,10 +194,10 @@ async function refreshProviders(showMessage = true, requireSuccess = false) {
           const apiKey = !isOfficial(provider.providerId) && config.configured && config.apiKeyMasked
             ? await backend.providerConfigRevealKey(profileId, provider.providerId).catch(() => null)
             : null;
-          return [provider.providerId, { config: { baseUrl: config.baseUrl, apiKeyMasked: config.apiKeyMasked, authStatus: config.officialAuthSnapshotStatus, configured: config.configured }, apiKey, size: snapshot.providerSessions.reduce((sum, session) => sum + session.sizeBytes, 0) }] as const;
+          return [provider.providerId, { config, apiKey, size: snapshot.providerSessions.reduce((sum, session) => sum + session.sizeBytes, 0) }] as const;
         } catch (error) {
           if (requireSuccess) throw error;
-          return [provider.providerId, { config: { baseUrl: null, apiKeyMasked: null, authStatus: null, configured: false }, apiKey: null, size: 0 }] as const;
+          return [provider.providerId, { config: null, apiKey: null, size: 0 }] as const;
         }
       }));
       providerConfigs.value = Object.fromEntries(entries.map(([id, value]) => [id, value.config]));
@@ -249,23 +228,24 @@ async function refreshProvider(provider: ProviderBucket) {
       backend.providerConfigRead(profileId, providerId),
       backend.providerWorkspace(profileId, providerId),
     ]);
+    if (workspace.activeProfileId !== profileId) return;
+    const currentId = snapshot.providerBuckets.find((item) => item.isCurrent)?.providerId ?? null;
+    if (currentId !== workspace.currentProviderId) {
+      // A different provider was applied outside the tool. Refresh both affected cards together.
+      await refreshProviders(false, true);
+      notify("供应商列表已刷新", "success");
+      return;
+    }
     const apiKey = !isOfficial(providerId) && config.configured && config.apiKeyMasked
       ? await backend.providerConfigRevealKey(profileId, providerId).catch(() => null)
       : null;
+    if (workspace.activeProfileId !== profileId) return;
     const freshBucket = snapshot.providerBuckets.find((item) => item.providerId === providerId);
     const bucketIndex = workspace.providerBuckets.findIndex((item) => item.providerId === providerId);
     if (freshBucket && bucketIndex >= 0) {
       workspace.providerBuckets[bucketIndex] = { ...workspace.providerBuckets[bucketIndex], ...freshBucket };
     }
-    providerConfigs.value = {
-      ...providerConfigs.value,
-      [providerId]: {
-        baseUrl: config.baseUrl,
-        apiKeyMasked: config.apiKeyMasked,
-        authStatus: config.officialAuthSnapshotStatus,
-        configured: config.configured,
-      },
-    };
+    providerConfigs.value[providerId] = config;
     const nextApiKeys = { ...providerApiKeys.value };
     if (apiKey) nextApiKeys[providerId] = apiKey;
     else delete nextApiKeys[providerId];
@@ -285,9 +265,18 @@ async function refreshProvider(provider: ProviderBucket) {
   }
 }
 function providerUseState(provider: ProviderBucket) {
-  if (provider.isCurrent) return "current";
   if (provider.configured === false) return "unconfigured";
-  return "available";
+  if (!provider.isCurrent) return "available";
+  const config = providerConfigs.value[provider.providerId];
+  const needsLogin = isOfficial(provider.providerId) && config && config.authKind !== "oauth";
+  return needsLogin || config?.hasPendingChanges ? "available" : "current";
+}
+function providerUseLabel(provider: ProviderBucket) {
+  const state = providerUseState(provider);
+  if (state === "unconfigured") return "暂无配置";
+  if (state === "current") return "正在使用";
+  if (!provider.isCurrent) return "立即使用";
+  return isOfficial(provider.providerId) ? "重新应用" : "应用更改";
 }
 async function selectProfile(profileId: string) {
   await workspace.selectProfile(profileId);
@@ -341,10 +330,21 @@ async function saveConfig() {
 }
 async function useProvider(provider: ProviderBucket) {
   if (imageMcpBusy.value) return;
-  if (provider.isCurrent || provider.configured === false || workspace.providerConfigSwitching) return;
+  if (providerUseState(provider) !== "available" || workspace.providerConfigSwitching) return;
   try {
     await workspace.selectProvider(provider.providerId);
+    if (workspace.activeProfileId !== provider.profileId) return;
     await workspace.switchProvider(provider.providerId);
+    if (workspace.activeProfileId !== provider.profileId) return;
+    const config = workspace.providerConfig;
+    if (config?.profileId === provider.profileId && config.providerId === provider.providerId) {
+      providerConfigs.value[provider.providerId] = config;
+      // Switching to a relay can capture a new official login for this directory.
+      const official = providerConfigs.value.openai;
+      if (official && !isOfficial(provider.providerId)) {
+        official.officialAuthSnapshotStatus = config.officialAuthSnapshotStatus;
+      }
+    }
     switchPrompt.value = provider.providerId;
   } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
 }
@@ -358,26 +358,6 @@ async function restartAfterSwitch() {
   } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
   finally { switchRestarting.value = false; }
 }
-async function openRecovery(provider: ProviderBucket) {
-  if (imageMcpBusy.value) return;
-  recoveryProviderId.value = provider.providerId;
-  recoverySelected.value = [];
-  recoveryCollapsedProviders.value = {};
-  recoveryLoading.value = true;
-  recoveryOpen.value = true;
-  try {
-    const ids = [...new Set(workspace.providerBuckets
-      .map((item) => item.providerId)
-      .filter((id) => id.toLowerCase() !== provider.providerId.toLowerCase()))];
-    recoveryGroups.value = (await Promise.all(ids.map(async (id) => ({
-      provider: id,
-      sessions: (await backend.providerWorkspace(provider.profileId, id)).providerSessions
-        .filter((session) => statusLabel(session) === "主会话"),
-    })))).filter((group) => group.sessions.length > 0);
-  } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-  finally { recoveryLoading.value = false; }
-}
-function closeRecovery() { if (!operationBusy.value) recoveryOpen.value = false; }
 async function openCleanup(provider: ProviderBucket) {
   if (imageMcpBusy.value) return;
   cleanupProviderId.value = provider.providerId;
@@ -404,23 +384,6 @@ async function confirmForceClose() {
   try { forcePrompt.value = false; await pendingOperation.value(); }
   catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
   finally { operationBusy.value = false; pendingOperation.value = null; }
-}
-async function restoreSelected() {
-  if (!recoverySelected.value.length) { notify("请至少选择一条主会话", "warning"); return; }
-  const ids = [...recoverySelected.value];
-  requestCloseAndRun("恢复会话", async () => {
-    const targetProvider = recoveryProviderId.value;
-    if (!targetProvider) throw new Error("未选择恢复目标供应商");
-    if (workspace.currentProviderId?.toLowerCase() !== targetProvider.toLowerCase()) {
-      await workspace.switchProvider(targetProvider);
-    }
-    workspace.selectedThreadIds = ids;
-    const preview = await workspace.previewReplication();
-    if (!preview.createCount) { notify("没有可恢复的会话", "warning"); return; }
-    const result = await workspace.executeReplication(`recovery-${Date.now()}`, true);
-    recoverySelected.value = [];
-    notify(`恢复完成：已创建 ${result.created.length} 条会话`, "success");
-  });
 }
 async function deleteSelectedCleanup() {
   const providerId = cleanupProviderId.value;
@@ -554,7 +517,7 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
         <section ref="storageRoot" class="storage-bar">
           <button type="button" class="storage-select" data-testid="storage-location-switch" :disabled="!hasMultipleStorageLocations || imageMcpBusy" :aria-expanded="storageMenuOpen && hasMultipleStorageLocations" aria-haspopup="menu" @click="toggleStorageMenu">
             <Database :size="15" aria-hidden="true" />
-            <span class="storage-label">配置目录</span>
+            <span class="storage-label">{{ workspace.activeProfile?.discoveryState === "pending" ? "待创建" : "配置目录" }}</span>
             <span class="storage-select-path">{{ workspace.activeProfile?.codexHome ?? "未发现存储位置" }}</span>
             <ChevronsUpDown :size="14" aria-hidden="true" />
           </button>
@@ -570,17 +533,26 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
         <div v-if="workspace.error" class="inline-error"><CircleAlert :size="16" />{{ workspace.error }}</div>
         <section class="provider-cards" aria-label="供应商列表">
           <article v-for="provider in workspace.providerBuckets" :key="provider.providerId" class="provider-card" :class="{ 'provider-card--current': provider.isCurrent }">
-            <header class="provider-card-header"><div class="provider-card-name"><OpenAILogo v-if="isOfficial(provider.providerId)" :size="20" /><Server v-else :size="19" /><strong>{{ providerDisplayName(provider.providerId) }}</strong></div><button type="button" class="provider-use-button" :class="`provider-use-button--${providerUseState(provider)}`" :disabled="provider.isCurrent || provider.configured === false || workspace.providerConfigSwitching" @click="useProvider(provider)">{{ provider.isCurrent ? "正在使用" : provider.configured === false ? "暂无配置" : "立即使用" }}</button></header>
+            <header class="provider-card-header"><div class="provider-card-name"><OpenAILogo v-if="isOfficial(provider.providerId)" :size="20" /><Server v-else :size="19" /><strong>{{ providerDisplayName(provider.providerId) }}</strong></div><button type="button" class="provider-use-button" :class="`provider-use-button--${providerUseState(provider)}`" :disabled="providerUseState(provider) !== 'available' || workspace.providerConfigSwitching" @click="useProvider(provider)">{{ providerUseLabel(provider) }}</button></header>
             <div class="provider-card-info">
               <div class="provider-card-meta">
-                <div v-if="isOfficial(provider.providerId)" class="provider-stat"><span>认证状态</span><strong>{{ authStatusLabel(providerConfigs[provider.providerId]?.authStatus, provider.configured) }}</strong></div>
+                <div v-if="isOfficial(provider.providerId)" class="provider-stat"><span>认证状态</span><strong>{{ authStatusLabel(provider) }}</strong></div>
                 <template v-else><div class="provider-stat provider-stat--copyable"><span>API 地址</span><AppTooltip class="provider-copy-tooltip" :content="providerBaseUrlValue(provider.providerId)"><button type="button" class="provider-copy-value" :disabled="providerBaseUrlValue(provider.providerId) === '未配置'" aria-label="复制 API 地址" @click="copyTextValue('API 地址', providerBaseUrlValue(provider.providerId))"><strong>{{ providerBaseUrlValue(provider.providerId) }}</strong></button></AppTooltip></div><div class="provider-stat provider-stat--copyable"><span>API 密钥</span><AppTooltip class="provider-copy-tooltip" :content="providerApiKeyValue(provider.providerId)"><button type="button" class="provider-copy-value" :disabled="providerApiKeyValue(provider.providerId) === '未配置'" aria-label="复制 API 密钥" @click="copyTextValue('API 密钥', providerApiKeyValue(provider.providerId))"><strong>{{ providerApiKeyValue(provider.providerId) }}</strong></button></AppTooltip></div></template>
               </div>
               <div class="provider-card-stats" aria-label="会话统计">
                 <div class="provider-stat"><span>主会话</span><strong>{{ provider.activeRootThreadCount }}</strong></div><div class="provider-stat"><span>归档会话</span><strong>{{ provider.archivedThreadCount }}</strong></div><div class="provider-stat"><span>子会话</span><strong>{{ provider.internalThreadCount }}</strong></div><div class="provider-stat"><span>总会话大小</span><strong>{{ formatBytes(providerTotalSize(provider.providerId)) }}</strong></div>
               </div>
             </div>
-            <footer class="provider-card-actions" :class="{ 'provider-card-actions--four': provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--two': !provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--one': isOfficial(provider.providerId) }"><button v-if="!isOfficial(provider.providerId)" type="button" class="card-action-button" :aria-label="provider.configured === false ? '添加供应商配置' : '修改供应商配置'" @click="openConfig('edit', provider)"><Plus v-if="provider.configured === false" :size="14" /><Edit3 v-else :size="14" />{{ provider.configured === false ? '添加配置' : '修改配置' }}</button><button v-if="provider.isCurrent" type="button" class="card-action-button" aria-label="恢复当前配置目录下的会话" @click="openRecovery(provider)"><History :size="14" />会话恢复</button><button type="button" class="card-action-button" aria-label="清理当前配置目录下的会话" @click="openCleanup(provider)"><Trash2 :size="14" />会话清理</button><button type="button" class="card-action-button" aria-label="刷新当前供应商信息" :disabled="providerRefreshing[provider.providerId]" @click="refreshProvider(provider)"><RefreshCw :size="14" :class="{ spinning: providerRefreshing[provider.providerId] }" />刷新</button></footer>
+            <footer class="provider-card-actions" :class="{ 'provider-card-actions--four': provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--two': !provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--one': isOfficial(provider.providerId) }">
+              <button v-if="!isOfficial(provider.providerId)" type="button" class="card-action-button" :aria-label="provider.configured === false ? '添加供应商配置' : '修改供应商配置'" @click="openConfig('edit', provider)"><Plus v-if="provider.configured === false" :size="14" /><Edit3 v-else :size="14" />{{ provider.configured === false ? '添加配置' : '修改配置' }}</button>
+              <a v-if="provider.isCurrent" class="card-action-button" aria-label="会话恢复"
+                :href="restoreChatsUrl" target="_blank" rel="noopener noreferrer"
+                @click.prevent="openExternal(restoreChatsUrl, '恢复会话教程打开失败，请重试')">
+                <ExternalLink :size="14" aria-hidden="true" />会话恢复
+              </a>
+              <button v-if="workspace.activeProfile?.discoveryState !== 'pending'" type="button" class="card-action-button" aria-label="清理当前配置目录下的会话" @click="openCleanup(provider)"><Trash2 :size="14" />会话清理</button>
+              <button type="button" class="card-action-button" aria-label="刷新当前供应商信息" :disabled="providerRefreshing[provider.providerId]" @click="refreshProvider(provider)"><RefreshCw :size="14" :class="{ spinning: providerRefreshing[provider.providerId] }" />刷新</button>
+            </footer>
           </article>
           <button type="button" class="add-provider-button" data-testid="add-provider" @click="openConfig('add')"><Plus :size="17" />添加配置</button>
         </section>
@@ -589,9 +561,40 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
     </main>
     <footer class="app-footer"><AppTooltip content="生图功能仅支持711EV使用" placement="top-start" :disabled="!imageMcpBlockedByProvider || workspaceBlocked"><button type="button" data-testid="image-mcp" :class="{ 'image-mcp-ready': imageMcpStatus === 'ready', 'image-mcp-repair': imageMcpStatus === 'repair' }" :aria-label="imageMcpLabel" :disabled="!imageMcpEligible || !workspace.activeProfileId || workspaceBlocked || imageMcpBusy || imageMcpChecking || operationBusy || configSaving || switchRestarting || workspace.providerConfigSwitching" @click="prepareImageMcp"><LoaderCircle v-if="imageMcpBusy" :size="14" class="spinning" /><ImagePlus v-else :size="14" />{{ imageMcpLabel }}</button></AppTooltip><button type="button" aria-label="打开推荐梯子" @click="openExternal('https://www.tntv2.net/auth/register?code=oow59s')"><Rocket :size="14" />推荐梯子</button><button type="button" aria-label="打开 711EV 中转站" @click="openExternal('https://ai.711ev.com/')"><Server :size="14" />中转站</button><AppTooltip :content="updateTooltip" placement="top-end"><button type="button" :disabled="updateChecking || updateInstalling" data-testid="check-application-update" @click="checkUpdate"><LoaderCircle v-if="updateChecking" :size="14" class="spinning" /><RefreshCw v-else :size="14" />检查更新</button></AppTooltip></footer>
 
-    <ModalDialog v-if="configDialog && !workspaceBlocked" :title="configDialog === 'add' ? '添加配置' : '修改配置'" modal-class="provider-config-modal" :close-disabled="configSaving" @close="closeConfig"><button v-if="configDialog === 'add'" type="button" class="provider-template-option" :class="{ active: configUse711Ev }" role="switch" :aria-checked="configUse711Ev" @click="toggle711EvPreset"><strong>使用711EV配置</strong><span class="provider-toggle-switch" :class="{ active: configUse711Ev }" aria-hidden="true"><span /></span></button><div class="provider-config-fields"><label>供应商名称<input v-model="configDraft.providerId" :disabled="configDialog === 'edit'" placeholder="例如 711EV-Codex" /></label><label>API 地址<input v-model="configDraft.baseUrl" placeholder="https://api.example.com/v1" /></label><label>API 密钥<div class="secret-field"><input v-model="configDraft.apiKey" :type="configKeyVisible ? 'text' : 'password'" autocomplete="new-password" placeholder="sk-xxxxxxxx" /><button type="button" class="secret-toggle" :aria-label="configKeyVisible ? '隐藏 API 密钥' : '显示 API 密钥'" :title="configKeyVisible ? '隐藏 API 密钥' : '显示 API 密钥'" @click="configKeyVisible = !configKeyVisible"><EyeOff v-if="configKeyVisible" :size="16" /><Eye v-else :size="16" /></button></div></label></div><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="configSaving" @click="closeConfig">取消</button><span class="spacer" /><button class="primary-button" :disabled="configSaving" @click="saveConfig"><LoaderCircle v-if="configSaving" :size="15" class="spinning" /><span v-else>保存配置</span></button></div></template></ModalDialog>
-     <ModalDialog v-if="recoveryOpen && !workspaceBlocked" title="选择要恢复的会话" modal-class="recovery-modal" :close-disabled="operationBusy" @close="closeRecovery"><div v-if="recoveryLoading" class="empty-state"><LoaderCircle :size="22" class="spinning" />正在读取会话</div><div v-else class="recovery-list"><section v-for="group in recoveryGroups" :key="group.provider" class="recovery-group"><h3><span class="recovery-group-heading"><span>{{ providerDisplayName(group.provider) }}</span><small>{{ group.sessions.length }} 条</small></span><button type="button" class="recovery-group-toggle" :class="{ 'is-collapsed': isRecoveryGroupCollapsed(group.provider) }" :aria-label="isRecoveryGroupCollapsed(group.provider) ? `展开 ${providerDisplayName(group.provider)} 会话` : `折叠 ${providerDisplayName(group.provider)} 会话`" :aria-expanded="!isRecoveryGroupCollapsed(group.provider)" @click="toggleRecoveryGroup(group.provider)"><ChevronDown :size="15" aria-hidden="true" /></button></h3><template v-if="!isRecoveryGroupCollapsed(group.provider)"><label v-for="session in group.sessions" :key="session.threadId" class="recovery-row"><input type="checkbox" :checked="recoverySelected.includes(session.threadId)" :disabled="statusLabel(session) !== '主会话' || operationBusy" @change="toggleRecoverySession(session, group.provider)" /><span class="recovery-title"><AppTooltip class="recovery-value-tooltip" :content="session.title"><strong>{{ session.title }}</strong></AppTooltip><AppTooltip class="recovery-value-tooltip" :content="session.cwd ?? session.threadId"><small><Folder :size="12" />{{ session.cwd ?? session.threadId }}</small></AppTooltip></span><span class="action-badge" :title="statusLabel(session)">{{ statusLabel(session) }}</span><span class="recovery-size" :title="formatBytes(session.sizeBytes)">{{ formatBytes(session.sizeBytes) }}</span></label></template></section></div><template #actions><div class="modal-actions recovery-actions"><button class="secondary-button" :disabled="operationBusy" @click="closeRecovery">取消</button><span class="spacer" /><button class="primary-button" :disabled="!recoverySelected.length || operationBusy" @click="restoreSelected"><Copy :size="15" />恢复选中</button></div></template></ModalDialog>
-    <ModalDialog v-if="cleanupOpen && !workspaceBlocked" title="会话清理" modal-class="recovery-modal" :close-disabled="operationBusy" @close="closeCleanup"><div v-if="cleanupLoading" class="empty-state"><LoaderCircle :size="22" class="spinning" />正在读取会话</div><div v-else class="recovery-list"><section class="recovery-group"><h3><span class="recovery-group-heading"><span>{{ providerDisplayName(cleanupProviderId ?? '') }}</span><small>{{ cleanupSessions.length }} 条</small></span></h3><label v-for="session in cleanupSessions" :key="session.threadId" class="recovery-row"><input type="checkbox" :checked="cleanupSelected.includes(session.threadId)" :disabled="operationBusy" @change="toggleCleanupSession(session)" /><span class="recovery-title"><AppTooltip class="recovery-value-tooltip" :content="session.title"><strong>{{ session.title }}</strong></AppTooltip><AppTooltip class="recovery-value-tooltip" :content="session.cwd ?? session.threadId"><small><Folder :size="12" />{{ session.cwd ?? session.threadId }}</small></AppTooltip></span><span class="action-badge" :title="statusLabel(session)">{{ statusLabel(session) }}</span><span class="recovery-size" :title="formatBytes(session.sizeBytes)">{{ formatBytes(session.sizeBytes) }}</span></label></section></div><template #actions><div class="modal-actions recovery-actions"><button class="secondary-button" :disabled="operationBusy" @click="closeCleanup">取消</button><span class="spacer" /><button class="primary-button" :disabled="!cleanupSelected.length || operationBusy" @click="deleteSelectedCleanup"><Trash2 :size="15" />删除选中</button></div></template></ModalDialog>
+    <ModalDialog v-if="configDialog && !workspaceBlocked" :title="configDialog === 'add' ? '添加配置' : '修改配置'"
+      modal-class="provider-config-modal" :close-disabled="configSaving" @close="closeConfig">
+      <button v-if="configDialog === 'add'" type="button" class="provider-template-option"
+        :class="{ active: configUse711Ev }" role="switch" :aria-checked="configUse711Ev" @click="toggle711EvPreset">
+        <strong>使用711EV配置</strong>
+        <span class="provider-toggle-switch" :class="{ active: configUse711Ev }" aria-hidden="true"><span /></span>
+      </button>
+      <div class="provider-config-fields">
+        <label>供应商名称<input v-model="configDraft.providerId" :disabled="configDialog === 'edit'" placeholder="例如 711EV-Codex" /></label>
+        <label>API 地址<input v-model="configDraft.baseUrl" placeholder="https://api.example.com/v1" /></label>
+        <div class="provider-key-field">
+          <label for="provider-api-key">API 密钥</label>
+          <div class="secret-field">
+            <input id="provider-api-key" v-model="configDraft.apiKey" :type="configKeyVisible ? 'text' : 'password'"
+              autocomplete="new-password" placeholder="sk-xxxxxxxx" />
+            <button type="button" class="secret-toggle" @mousedown.prevent
+              :aria-label="configKeyVisible ? '隐藏 API 密钥' : '显示 API 密钥'"
+              :title="configKeyVisible ? '隐藏 API 密钥' : '显示 API 密钥'" @click="configKeyVisible = !configKeyVisible">
+              <EyeOff v-if="configKeyVisible" :size="16" /><Eye v-else :size="16" />
+            </button>
+          </div>
+        </div>
+      </div>
+      <template #actions>
+        <div class="modal-actions">
+          <button class="secondary-button" :disabled="configSaving" @click="closeConfig">取消</button>
+          <span class="spacer" />
+          <button class="primary-button" :disabled="configSaving" @click="saveConfig">
+            <LoaderCircle v-if="configSaving" :size="15" class="spinning" /><span v-else>保存配置</span>
+          </button>
+        </div>
+      </template>
+    </ModalDialog>
+    <ModalDialog v-if="cleanupOpen && !workspaceBlocked" title="会话清理" modal-class="cleanup-modal" :close-disabled="operationBusy" @close="closeCleanup"><div v-if="cleanupLoading" class="empty-state"><LoaderCircle :size="22" class="spinning" />正在读取会话</div><div v-else class="cleanup-list"><section class="cleanup-group"><h3><span class="cleanup-group-heading"><span>{{ providerDisplayName(cleanupProviderId ?? '') }}</span><small>{{ cleanupSessions.length }} 条</small></span></h3><label v-for="session in cleanupSessions" :key="session.threadId" class="cleanup-row"><input type="checkbox" :checked="cleanupSelected.includes(session.threadId)" :disabled="operationBusy" @change="toggleCleanupSession(session)" /><span class="cleanup-title"><AppTooltip class="cleanup-value-tooltip" :content="session.title"><strong>{{ session.title }}</strong></AppTooltip><AppTooltip class="cleanup-value-tooltip" :content="session.cwd ?? session.threadId"><small><Folder :size="12" />{{ session.cwd ?? session.threadId }}</small></AppTooltip></span><span class="action-badge" :title="statusLabel(session)">{{ statusLabel(session) }}</span><span class="cleanup-size" :title="formatBytes(session.sizeBytes)">{{ formatBytes(session.sizeBytes) }}</span></label></section></div><template #actions><div class="modal-actions cleanup-actions"><button class="secondary-button" :disabled="operationBusy" @click="closeCleanup">取消</button><span class="spacer" /><button class="primary-button" :disabled="!cleanupSelected.length || operationBusy" @click="deleteSelectedCleanup"><Trash2 :size="15" />删除选中</button></div></template></ModalDialog>
     <ModalDialog v-if="forcePrompt && !workspaceBlocked" :title="`关闭 ChatGPT 后继续${pendingOperationLabel}`" modal-class="force-close-modal" backdrop-class="high-priority" :close-disabled="operationBusy" @close="cancelForcePrompt"><div class="force-close-warning"><TriangleAlert :size="18" /><span>执行{{ pendingOperationLabel }}前需要关闭 ChatGPT 客户端，请先保存未完成的工作。点击“立即关闭”后，工具会关闭客户端并继续当前操作。</span></div><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="operationBusy" @click="cancelForcePrompt">取消</button><span class="spacer" /><button class="primary-button" :disabled="operationBusy" @click="confirmForceClose"><LoaderCircle v-if="operationBusy" :size="15" class="spinning" /><span>{{ operationBusy ? '处理中…' : '立即关闭' }}</span></button></div></template></ModalDialog>
     <ModalDialog v-if="switchPrompt && !workspaceBlocked" title="是否重启 ChatGPT？" :close-disabled="switchRestarting" @close="switchPrompt = null"><p>配置已写入当前 CODEX_HOME。重启 ChatGPT 后，新供应商配置才会生效。</p><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="switchRestarting" @click="switchPrompt = null">暂不重启</button><span class="spacer" /><button class="primary-button" :disabled="switchRestarting" @click="restartAfterSwitch"><LoaderCircle v-if="switchRestarting" :size="15" class="spinning" /><RefreshCw v-else :size="15" />立即重启</button></div></template></ModalDialog>
     <ModalDialog v-if="updateOpen && updateInfo" :title="`发现新版本 ${updateInfo.version}`" :close-disabled="updateInstalling" @close="updateOpen = false"><p>{{ updateInfo.body || '发现新版本，建议立即更新。' }}</p><template #actions><div class="modal-actions"><button class="secondary-button" @click="updateOpen = false">稍后</button><span class="spacer" /><button class="primary-button" :disabled="updateInstalling" @click="installUpdate">{{ updateInstalling ? '正在更新…' : '立即更新' }}</button></div></template></ModalDialog>

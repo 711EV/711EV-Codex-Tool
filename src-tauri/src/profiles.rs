@@ -31,7 +31,10 @@ pub fn read_provider(home: &Path, fallback: &str) -> String {
     let Ok(content) = fs::read_to_string(home.join("config.toml")) else {
         return fallback.to_string();
     };
-    let Ok(value) = content.parse::<toml::Value>() else {
+    let Ok(value) = content
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+    else {
         return fallback.to_string();
     };
     let root_provider = value

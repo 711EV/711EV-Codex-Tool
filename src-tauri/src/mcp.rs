@@ -94,6 +94,13 @@ async fn run(
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(&data_dir)?;
         let profile = store.get_profile(&profile_id)?;
+        crate::discovery::check_home_path(&profile.home_path()).map_err(AppError::InvalidPath)?;
+        if matches!(operation, Operation::Refresh)
+            && (profile.discovery_state == "pending"
+                || crate::discovery::read_toml(&profile.home_path().join("config.toml")).is_none())
+        {
+            return Ok(None);
+        }
         let home = validated_home(&profile)?;
         let _lock = acquire_home_lock(&data_dir, &profile.id)?;
         let root = runtime_directory(&data_dir, &profile.id)?;
@@ -181,9 +188,11 @@ async fn run(
 
 fn validated_home(profile: &Profile) -> AppResult<PathBuf> {
     let home = profile.home_path();
+    crate::discovery::check_home_path(&home).map_err(AppError::InvalidPath)?;
     if profile.discovery_state != "active"
         || !home.is_absolute()
-        || validate_codex_home(&home) != CodexHomeStatus::Valid
+        || (validate_codex_home(&home) != CodexHomeStatus::Valid
+            && !crate::discovery::is_codex_config(&home.join("config.toml")))
     {
         return Err(AppError::Message(
             "当前配置目录不可用，请刷新配置目录后重试".into(),

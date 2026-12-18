@@ -190,6 +190,7 @@ pub struct ProviderScan {
 impl ProviderScan {
     pub fn workspace(&self, requested_provider: Option<&str>) -> ProviderWorkspaceSnapshot {
         let selected_provider_id = requested_provider
+            .map(workspace_provider_id)
             .filter(|provider_id| {
                 self.buckets
                     .iter()
@@ -225,6 +226,15 @@ fn is_official_provider(provider_id: &str) -> bool {
     provider_id.eq_ignore_ascii_case("openai")
 }
 
+// Only the built-in provider has a case-insensitive identity. Keep custom IDs intact.
+fn workspace_provider_id(id: &str) -> &str {
+    if is_official_provider(id) {
+        "openai"
+    } else {
+        id
+    }
+}
+
 pub fn provider_scan_from_snapshots(
     profile: &Profile,
     mappings: &[ReplicaMapping],
@@ -242,25 +252,31 @@ pub fn provider_scan_from_snapshots(
             && !archived_thread_ids.contains(&mapping.replica_thread_id)
     };
     let mut buckets = BTreeMap::<String, ProviderBucket>::new();
-    let mut ensure_bucket = |provider_id: &str| {
-        buckets
-            .entry(provider_id.to_string())
-            .or_insert_with(|| ProviderBucket {
-                profile_id: profile.id.clone(),
-                provider_id: provider_id.to_string(),
-                is_current: provider_id == current_provider,
-                active_root_thread_count: 0,
-                archived_thread_count: 0,
-                internal_thread_count: 0,
-                replicated_count: 0,
-                configured: false,
-            });
+    let make_bucket = |id: &str| ProviderBucket {
+        profile_id: profile.id.clone(),
+        provider_id: id.to_string(),
+        is_current: profile.discovery_state != "pending"
+            && id == workspace_provider_id(&current_provider),
+        active_root_thread_count: 0,
+        archived_thread_count: 0,
+        internal_thread_count: 0,
+        replicated_count: 0,
+        configured: is_official_provider(id),
     };
-    ensure_bucket(&current_provider);
-    for provider in &profile.providers {
-        ensure_bucket(&provider.id);
+    // The official login is available even before the first session or saved credential.
+    let discovered = profile
+        .providers
+        .iter()
+        .map(|provider| provider.id.as_str());
+    for id in ["openai", current_provider.as_str()]
+        .into_iter()
+        .chain(discovered)
+        .map(workspace_provider_id)
+    {
+        buckets
+            .entry(id.to_owned())
+            .or_insert_with(|| make_bucket(id));
     }
-    drop(ensure_bucket);
 
     let replica_mappings = mappings
         .iter()
@@ -278,22 +294,11 @@ pub fn provider_scan_from_snapshots(
     let mut sessions_by_provider = HashMap::<String, Vec<ProviderSessionRecord>>::new();
 
     for snapshot in snapshots {
-        let provider_id = snapshot
-            .provider_id
-            .clone()
-            .unwrap_or_else(|| "unknown".into());
+        let provider_id =
+            workspace_provider_id(snapshot.provider_id.as_deref().unwrap_or("unknown")).to_owned();
         let bucket = buckets
             .entry(provider_id.clone())
-            .or_insert_with(|| ProviderBucket {
-                profile_id: profile.id.clone(),
-                provider_id: provider_id.clone(),
-                is_current: provider_id == current_provider,
-                active_root_thread_count: 0,
-                archived_thread_count: 0,
-                internal_thread_count: 0,
-                replicated_count: 0,
-                configured: false,
-            });
+            .or_insert_with(|| make_bucket(&provider_id));
         if snapshot.archived {
             bucket.archived_thread_count += 1;
         } else if is_interactive(&snapshot.source_kind) {
@@ -335,7 +340,7 @@ pub fn provider_scan_from_snapshots(
         .iter()
         .filter(|mapping| mapping.status == "verified" && mapping_is_active(mapping))
     {
-        if let Some(bucket) = buckets.get_mut(&mapping.source_provider_id) {
+        if let Some(bucket) = buckets.get_mut(workspace_provider_id(&mapping.source_provider_id)) {
             bucket.replicated_count += 1;
         }
     }
@@ -693,7 +698,9 @@ fn cleanup_items(
                     !snapshot.archived && snapshot.source_kind == ThreadSourceKind::Internal
                 }
             };
-            in_scope && snapshot.provider_id.as_deref().unwrap_or("unknown") == provider_id
+            in_scope
+                && workspace_provider_id(snapshot.provider_id.as_deref().unwrap_or("unknown"))
+                    == workspace_provider_id(provider_id)
         })
         .map(|snapshot| ArchiveCleanupItem {
             thread_id: snapshot.thread_id.clone(),
@@ -832,9 +839,15 @@ pub fn execute(
     selected_ids: &[String],
     force_close_client: bool,
     request_id: &str,
+    expected_target: Option<&str>,
     report: &dyn Fn(ReplicationProgress),
 ) -> AppResult<ReplicationResult> {
     let target_provider = current_provider(profile)?;
+    if expected_target.is_some_and(|expected| expected != target_provider) {
+        return Err(AppError::Message(
+            "当前供应商已变化，请重新选择要恢复的会话".into(),
+        ));
+    }
     let job_id = Uuid::new_v4().to_string();
     execute_with_progress(
         data_dir,
@@ -1753,7 +1766,7 @@ fn assert_current_provider(profile: &Profile, expected: &str) -> AppResult<()> {
     let actual = current_provider(profile)?;
     if actual != expected {
         return Err(AppError::Message(format!(
-            "current Provider changed from {expected} to {actual}; rescan before retrying"
+            "当前供应商已从 {expected} 变更为 {actual}，请重新选择要恢复的会话"
         )));
     }
     Ok(())
@@ -2375,10 +2388,13 @@ mod tests {
         write_rollout(temp.path(), "one", "OpenAI-API", "vscode");
         write_rollout(temp.path(), "two", "custom", "cli");
         write_rollout(temp.path(), "three", "openai", "vscode");
+        write_rollout(temp.path(), "four", "OpenAI", "vscode");
         let data = tempfile::tempdir().unwrap();
         let store = Store::open(data.path()).unwrap();
         let buckets = provider_list(&store, &profile(temp.path(), "custom")).unwrap();
+        assert_eq!(buckets.len(), 3);
         assert_eq!(buckets[0].provider_id, "openai");
+        assert_eq!(buckets[0].active_root_thread_count, 2);
         assert_eq!(buckets[1].provider_id, "custom");
         assert!(buckets
             .iter()

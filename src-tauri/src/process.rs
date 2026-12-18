@@ -268,6 +268,17 @@ pub fn force_restart(app_path: Option<&str>, codex_home: &Path) -> AppResult<boo
     Ok(true)
 }
 
+pub fn installed_or_running() -> AppResult<bool> {
+    if process_system()
+        .processes()
+        .values()
+        .any(|process| is_main_desktop_process(process))
+    {
+        return Ok(true);
+    }
+    Ok(installed_target()?.is_some())
+}
+
 fn resolve_restart_target(
     app_path: Option<&str>,
     codex_home: &Path,

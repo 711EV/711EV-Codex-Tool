@@ -16,7 +16,7 @@ use fs2::FileExt;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -47,90 +47,42 @@ pub fn templates() -> Vec<ProviderConfigTemplate> {
     }]
 }
 
-/// Normalizes the main config.toml fields required by this tool.
-///
-/// Only the primary config file is touched. The file-backed credential store
-/// is mandatory because provider switching and OAuth snapshots operate on
-/// auth.json. The other defaults are added only when the user has not already
-/// configured them.
-pub fn ensure_required_main_config(
-    data_dir: &Path,
-    profile_id: &str,
-    home: &Path,
-) -> AppResult<bool> {
-    let _lock = acquire_home_lock(data_dir, profile_id)?;
-    ensure_required_main_config_locked(home)
+// Only an explicit switch serializes this document. Missing or malformed
+// content is repairable. File access errors must reach the caller first.
+fn main_document(bytes: &[u8]) -> DocumentMut {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.trim_start_matches('\u{feff}').parse().ok())
+        .unwrap_or_default()
 }
 
-fn ensure_required_main_config_locked(home: &Path) -> AppResult<bool> {
-    let config_path = home.join("config.toml");
-    let existed = config_path.is_file();
-    let original = read_optional(&config_path)?;
-    let content = std::str::from_utf8(&original)
-        .map_err(|error| AppError::Message(format!("config.toml 不是有效 UTF-8: {error}")))?;
-    let mut document = parse_document(content)?;
-    let mut changed = false;
-
-    if document
-        .get("cli_auth_credentials_store")
-        .and_then(Item::as_str)
-        != Some(FILE_AUTH_STORE)
-    {
-        set_string_value(
-            document.as_table_mut(),
-            "cli_auth_credentials_store",
-            FILE_AUTH_STORE,
-        );
-        changed = true;
-    }
-    if document.get("disable_response_storage").is_none() {
-        set_bool_value(document.as_table_mut(), "disable_response_storage", true);
-        changed = true;
-    }
-    if document.get("service_tier").is_none() {
-        set_string_value(
-            document.as_table_mut(),
-            "service_tier",
-            DEFAULT_SERVICE_TIER,
-        );
-        changed = true;
-    }
-    if !changed {
-        return Ok(false);
-    }
-
-    let candidate = document.to_string();
-    if let Err(error) = write_atomic(&config_path, candidate.as_bytes())
-        .and_then(|_| validate_required_main_config(&config_path))
-    {
-        if existed {
-            let _ = write_atomic(&config_path, &original);
-        } else {
-            let _ = fs::remove_file(&config_path);
-            let _ = sync_parent(&config_path);
-        }
-        return Err(error);
-    }
-    Ok(true)
+fn main_values(bytes: &[u8]) -> toml::Value {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.trim_start_matches('\u{feff}').parse().ok())
+        .unwrap_or_else(|| toml::Value::Table(Default::default()))
 }
 
-fn validate_required_main_config(config_path: &Path) -> AppResult<()> {
-    let content = fs::read_to_string(config_path)?;
-    let parsed = content
-        .parse::<toml::Value>()
-        .map_err(|error| AppError::Message(format!("config.toml 写入后解析失败: {error}")))?;
-    let valid = parsed
-        .get("cli_auth_credentials_store")
-        .and_then(toml::Value::as_str)
-        == Some(FILE_AUTH_STORE)
-        && parsed.get("disable_response_storage").is_some()
-        && parsed.get("service_tier").is_some();
-    if !valid {
-        return Err(AppError::Message(
-            "config.toml 必要字段写入后校验失败".into(),
-        ));
+fn set_main_fields(document: &mut DocumentMut, provider_id: &str) {
+    let root = document.as_table_mut();
+    set_string_value(root, "model_provider", provider_id);
+    set_string_value(root, "cli_auth_credentials_store", FILE_AUTH_STORE);
+    if root.get("disable_response_storage").is_none() {
+        set_bool_value(root, "disable_response_storage", true);
     }
-    Ok(())
+    if root.get("service_tier").is_none() {
+        set_string_value(root, "service_tier", DEFAULT_SERVICE_TIER);
+    }
+}
+
+fn check_profile_path(profile: &Profile) -> AppResult<()> {
+    let home = profile.home_path();
+    crate::discovery::check_home_path(&home).map_err(AppError::InvalidPath)?;
+    match profile.discovery_state.as_str() {
+        "active" if home.is_dir() => Ok(()),
+        "pending" => Ok(()),
+        _ => Err(AppError::Message("当前配置目录不可用，请重新检测".into())),
+    }
 }
 
 pub fn read(
@@ -155,7 +107,6 @@ pub fn save(
     store: &Store,
     input: ProviderConfigInput,
 ) -> AppResult<ProviderConfigView> {
-    recover_transactions(data_dir, store)?;
     let profile = store.get_profile(&input.profile_id)?;
     let use_711ev_defaults = input.template.as_deref() == Some("711ev");
     let input_provider_id = input.provider_id.trim();
@@ -192,12 +143,8 @@ pub fn save(
     let base_url = normalize_url(raw_url)?;
 
     let _lock = acquire_home_lock(data_dir, &profile.id)?;
-    let config_path = profile.home_path().join("config.toml");
-    let content_bytes = read_optional(&config_path)?;
-    let content = String::from_utf8_lossy(&content_bytes).into_owned();
-    let parsed = content
-        .parse::<toml::Value>()
-        .map_err(|error| AppError::Message(format!("config.toml 解析失败: {error}")))?;
+    check_profile_path(&profile)?;
+    let parsed = main_values(&read_optional(&profile.home_path().join("config.toml"))?);
     let conflicting_file_id = parsed
         .get("model_providers")
         .and_then(toml::Value::as_table)
@@ -232,41 +179,9 @@ pub fn save(
         created_at: timestamp.clone(),
         updated_at: timestamp,
     };
-    let previous_row = store.get_provider_config(&input.profile_id, provider_id)?;
-    let current_provider = top_level_provider(&parsed).unwrap_or_default();
-    let editing_current = current_provider.eq_ignore_ascii_case(provider_id);
-
-    // Editing the active provider only changes the desired SQLite record. The
-    // existing disk projection is applied later by the explicit switch/apply
-    // action, so saving a form cannot change a running Codex configuration.
-    if !editing_current {
-        let candidate = upsert_provider_section(&content, provider_id, &row, false)?;
-        store.upsert_provider_config(&row)?;
-        if let Err(error) = write_atomic(&config_path, candidate.as_bytes()).and_then(|_| {
-            validate_saved_provider_definition(&config_path, provider_id, &row, &current_provider)
-        }) {
-            let _ = write_atomic(&config_path, &content_bytes);
-            restore_provider_row(store, previous_row, &input.profile_id, provider_id);
-            return Err(error);
-        }
-    } else {
-        store.upsert_provider_config(&row)?;
-    }
-    ensure_profile_provider(store, profile, provider_id, &config_path)?;
-    read(data_dir, store, &input.profile_id, provider_id)
-}
-
-fn restore_provider_row(
-    store: &Store,
-    previous: Option<ProviderConfigRow>,
-    profile_id: &str,
-    provider_id: &str,
-) {
-    if let Some(previous) = previous {
-        let _ = store.upsert_provider_config(&previous);
-    } else {
-        let _ = store.delete_provider_config(profile_id, provider_id);
-    }
+    // Both current and inactive providers remain drafts until explicitly applied.
+    store.upsert_provider_config(&row)?;
+    read_for_profile(data_dir, store, &profile, provider_id)
 }
 
 pub fn switch(
@@ -281,21 +196,22 @@ pub fn switch(
     let profile = store.get_profile(profile_id)?;
     let home = profile.home_path();
     let _lock = acquire_home_lock(data_dir, &profile.id)?;
-    ensure_required_main_config_locked(&home)?;
-
-    // Capture an OAuth login immediately before replacing auth.json. This
-    // handles a token refresh that happened after the last polling pass.
-    capture_official_snapshot_locked(data_dir, store, &profile)?;
-
+    check_profile_path(&profile)?;
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
-    let config_existed = config_path.is_file();
-    let config_before = read_optional(&config_path)?;
-    let auth_before = read_optional(&auth_path)?;
-    let auth_existed = auth_path.is_file();
-    let mut target = build_switch_target(store, &profile, provider_id, &config_before)?;
-    let keep_image = mcp_configuration::provider_is_eligible(&config_before)
-        .map_err(AppError::Message)?
+    let config_before = read_file(&config_path)?;
+    let auth_before = read_stable_file(&auth_path)?;
+    let config_existed = config_before.is_some();
+    let auth_existed = auth_before.is_some();
+    let config_before = config_before.unwrap_or_default();
+    let auth_before = auth_before.unwrap_or_default();
+    // Keep the exact same official login that the transaction will replace.
+    save_official_snapshot(data_dir, store, &profile, &auth_before)?;
+
+    let document = main_document(&config_before);
+    let source_eligible = mcp_configuration::document_is_eligible(&document);
+    let mut target = build_switch_target(store, &profile, provider_id, document)?;
+    let keep_image = source_eligible
         && mcp_configuration::provider_is_eligible(&target.config).map_err(AppError::Message)?;
     let agents_path = home.join("AGENTS.md");
     let agents_update = if keep_image {
@@ -314,72 +230,86 @@ pub fn switch(
             .map_err(AppError::Message)?;
         Some((before, after))
     };
+    if profile.discovery_state == "pending" {
+        fs::create_dir_all(&home)?;
+        check_profile_path(&profile)?;
+    }
     let transaction_id = Uuid::new_v4().to_string();
     let transaction_dir = data_dir.join("transactions").join(&transaction_id);
-    fs::create_dir_all(&transaction_dir)?;
-    set_private_directory_permissions(&transaction_dir)?;
-    let config_backup = transaction_dir.join("config.before");
-    let auth_backup = transaction_dir.join("auth.before");
-    let config_candidate = transaction_dir.join("config.after");
-    let auth_candidate = transaction_dir.join("auth.after");
-    write_atomic(&config_backup, &config_before)?;
-    write_atomic(&auth_backup, &auth_before)?;
-    write_atomic(&config_candidate, &target.config)?;
-    if let Some(auth) = &target.auth {
-        write_atomic(&auth_candidate, auth)?;
-    }
-    set_private_file_permissions(&config_backup)?;
-    set_private_file_permissions(&auth_backup)?;
-    set_private_file_permissions(&config_candidate)?;
-    if auth_candidate.is_file() {
-        set_private_file_permissions(&auth_candidate)?;
-    }
-    let agents_change = agents_update
-        .map(|(before, after)| -> AppResult<AgentsFileChange> {
-            let backup = transaction_dir.join("agents.before");
-            let candidate = transaction_dir.join("agents.after");
-            for (path, bytes) in [(&backup, &before), (&candidate, &after)] {
-                if let Some(bytes) = bytes {
-                    write_atomic(path, bytes)?;
-                    set_private_file_permissions(path)?;
+    let staged = (|| -> AppResult<ProviderSwitchTransactionRow> {
+        fs::create_dir_all(&transaction_dir)?;
+        set_private_directory_permissions(&transaction_dir)?;
+        let config_backup = transaction_dir.join("config.before");
+        let auth_backup = transaction_dir.join("auth.before");
+        let config_candidate = transaction_dir.join("config.after");
+        let auth_candidate = transaction_dir.join("auth.after");
+        write_atomic(&config_backup, &config_before)?;
+        write_atomic(&auth_backup, &auth_before)?;
+        write_atomic(&config_candidate, &target.config)?;
+        if let Some(auth) = &target.auth {
+            write_atomic(&auth_candidate, auth)?;
+        }
+        set_private_file_permissions(&config_backup)?;
+        set_private_file_permissions(&auth_backup)?;
+        set_private_file_permissions(&config_candidate)?;
+        if auth_candidate.is_file() {
+            set_private_file_permissions(&auth_candidate)?;
+        }
+        let agents_change = agents_update
+            .map(|(before, after)| -> AppResult<AgentsFileChange> {
+                let backup = transaction_dir.join("agents.before");
+                let candidate = transaction_dir.join("agents.after");
+                for (path, bytes) in [(&backup, &before), (&candidate, &after)] {
+                    if let Some(bytes) = bytes {
+                        write_atomic(path, bytes)?;
+                        set_private_file_permissions(path)?;
+                    }
                 }
-            }
-            Ok(AgentsFileChange {
-                backup_path: backup.to_string_lossy().into_owned(),
-                candidate_path: candidate.to_string_lossy().into_owned(),
-                original_sha256: before.as_deref().map(digest),
-                expected_sha256: after.as_deref().map(digest),
+                Ok(AgentsFileChange {
+                    backup_path: backup.to_string_lossy().into_owned(),
+                    candidate_path: candidate.to_string_lossy().into_owned(),
+                    original_sha256: before.as_deref().map(digest),
+                    expected_sha256: after.as_deref().map(digest),
+                })
             })
-        })
-        .transpose()?;
-    let transaction = ProviderSwitchTransactionRow {
-        id: transaction_id.clone(),
-        profile_id: profile_id.to_string(),
-        provider_id: provider_id.to_string(),
-        codex_home: home.to_string_lossy().to_string(),
-        config_backup_path: config_backup.to_string_lossy().to_string(),
-        config_existed,
-        auth_backup_path: auth_backup.to_string_lossy().to_string(),
-        auth_existed,
-        config_candidate_path: config_candidate.to_string_lossy().to_string(),
-        auth_candidate_path: auth_candidate.to_string_lossy().to_string(),
-        auth_target_exists: target.auth.is_some(),
-        expected_config_sha256: digest(&target.config),
-        expected_auth_sha256: target.auth.as_deref().map(digest),
-        agents_change,
-        phase: "prepared".into(),
-        created_at: Utc::now().to_rfc3339(),
-    };
-    if let Err(error) = store.insert_switch_transaction(&transaction) {
+            .transpose()?;
+        let transaction = ProviderSwitchTransactionRow {
+            id: transaction_id.clone(),
+            profile_id: profile_id.to_string(),
+            provider_id: provider_id.to_string(),
+            codex_home: home.to_string_lossy().to_string(),
+            config_backup_path: config_backup.to_string_lossy().to_string(),
+            config_existed,
+            auth_backup_path: auth_backup.to_string_lossy().to_string(),
+            auth_existed,
+            config_candidate_path: config_candidate.to_string_lossy().to_string(),
+            auth_candidate_path: auth_candidate.to_string_lossy().to_string(),
+            auth_target_exists: target.auth.is_some(),
+            expected_config_sha256: digest(&target.config),
+            expected_auth_sha256: target.auth.as_deref().map(digest),
+            agents_change,
+            phase: "prepared".into(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        store.insert_switch_transaction(&transaction)?;
+        Ok(transaction)
+    })();
+    let transaction = staged.inspect_err(|_| {
         let _ = fs::remove_dir_all(&transaction_dir);
-        return Err(error);
-    }
+    })?;
 
     let result = commit_switch_transaction(store, &transaction);
     match result {
         Ok(()) => {
             finish_transaction(store, &transaction)?;
             let mut updated_profile = profile.clone();
+            updated_profile.discovery_state = "active".into();
+            updated_profile.last_seen_at = Some(Utc::now().to_rfc3339());
+            updated_profile.kind = if provider_id.eq_ignore_ascii_case(OFFICIAL_ID) {
+                crate::models::ProfileKind::ChatGptAccount
+            } else {
+                crate::models::ProfileKind::CustomApi
+            };
             updated_profile.provider_id = provider_id.to_string();
             for provider in &mut updated_profile.providers {
                 provider.active = provider.id == provider_id;
@@ -428,43 +358,42 @@ fn build_switch_target(
     store: &Store,
     profile: &Profile,
     provider_id: &str,
-    config: &[u8],
+    mut document: DocumentMut,
 ) -> AppResult<SwitchTarget> {
-    let config_text = std::str::from_utf8(config)
-        .map_err(|error| AppError::Message(format!("config.toml 不是有效 UTF-8: {error}")))?;
-    if provider_id.eq_ignore_ascii_case(OFFICIAL_ID) {
-        let config = set_top_level_provider(config_text, OFFICIAL_ID)?;
-        let auth = if let Some(snapshot) = store.get_official_snapshot(&profile.id)? {
+    let auth = if provider_id.eq_ignore_ascii_case(OFFICIAL_ID) {
+        set_main_fields(&mut document, OFFICIAL_ID);
+        if let Some(snapshot) = store.get_official_snapshot(&profile.id)? {
             let path = PathBuf::from(snapshot.snapshot_path);
-            if path.is_file() {
-                let bytes = fs::read(path)?;
-                if digest(&bytes) != snapshot.source_sha256 {
-                    return Err(AppError::Message(
-                        "官方凭据快照完整性校验失败，已中止切换".into(),
-                    ));
-                }
-                Some(bytes)
-            } else {
-                None
+            crate::mcp::reject_link(&path)?;
+            let bytes = read_file(&path)?;
+            if bytes.as_ref().is_some_and(|content| {
+                digest(content) != snapshot.source_sha256 || !is_oauth_auth(content)
+            }) {
+                return Err(AppError::Message(
+                    "官方凭据快照完整性校验失败，已中止切换".into(),
+                ));
             }
+            bytes
         } else {
             None
-        };
-        return Ok(SwitchTarget {
-            config: config.into_bytes(),
-            auth,
-        });
-    }
-
-    let row = store
-        .get_provider_config(&profile.id, provider_id)?
-        .ok_or_else(|| AppError::Message("该供应商尚未配置 API 密钥，请先完成配置".into()))?;
-    let config = upsert_provider_section(config_text, provider_id, &row, true)?;
-    let config = set_top_level_provider(&config, provider_id)?;
-    let auth = serde_json::to_vec_pretty(&json!({ "OPENAI_API_KEY": row.api_key }))?;
+        }
+    } else {
+        let row = store
+            .get_provider_config(&profile.id, provider_id)?
+            .ok_or_else(|| AppError::Message("该供应商尚未配置 API 密钥，请先完成配置".into()))?;
+        set_main_fields(&mut document, provider_id);
+        upsert_provider_section(&mut document, &row);
+        Some(serde_json::to_vec_pretty(
+            &json!({ "OPENAI_API_KEY": row.api_key }),
+        )?)
+    };
+    let config = document.to_string();
+    config
+        .parse::<DocumentMut>()
+        .map_err(|_| AppError::Message("无法生成有效的 config.toml".into()))?;
     Ok(SwitchTarget {
         config: config.into_bytes(),
-        auth: Some(auth),
+        auth,
     })
 }
 
@@ -473,6 +402,7 @@ fn commit_switch_transaction(
     transaction: &ProviderSwitchTransactionRow,
 ) -> AppResult<()> {
     let home = Path::new(&transaction.codex_home);
+    check_transaction_files(transaction)?;
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let config_candidate = read_and_verify(
@@ -488,6 +418,7 @@ fn commit_switch_transaction(
     )?;
     store.update_switch_transaction_phase(&transaction.id, "config_committed")?;
 
+    ensure_auth_is_original_or_target(transaction, &auth_path)?;
     apply_auth_target(transaction, &auth_path)?;
     store.update_switch_transaction_phase(&transaction.id, "auth_committed")?;
     apply_agents_target(transaction)?;
@@ -500,6 +431,8 @@ fn commit_switch_transaction(
 pub fn recover_transactions(data_dir: &Path, store: &Store) -> AppResult<()> {
     for transaction in store.list_pending_switch_transactions()? {
         let _lock = acquire_home_lock(data_dir, &transaction.profile_id)?;
+        crate::discovery::check_home_path(Path::new(&transaction.codex_home))
+            .map_err(AppError::InvalidPath)?;
         // Interrupted three-file switches roll back together, including removed rules.
         if transaction.agents_change.is_some() {
             restore_transaction(&transaction)?;
@@ -534,20 +467,10 @@ fn resume_transaction(store: &Store, transaction: &ProviderSwitchTransactionRow)
     let home = Path::new(&transaction.codex_home);
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
+    check_transaction_files(transaction)?;
     match transaction.phase.as_str() {
         "prepared" => {
-            let config_hash = file_hash(&config_path);
-            let original_config_hash = original_file_hash(
-                Path::new(&transaction.config_backup_path),
-                transaction.config_existed,
-            );
-            if config_hash.as_deref() != Some(transaction.expected_config_sha256.as_str())
-                && config_hash != original_config_hash
-            {
-                return Err(AppError::Message(
-                    "config.toml 在事务恢复前已被其他内容修改，不能覆盖".into(),
-                ));
-            }
+            let config_hash = checked_file_hash(&config_path)?;
             if config_hash.as_deref() != Some(transaction.expected_config_sha256.as_str()) {
                 let candidate = read_and_verify(
                     Path::new(&transaction.config_candidate_path),
@@ -652,23 +575,44 @@ fn ensure_agents_is_original_or_target(path: &Path, change: &AgentsFileChange) -
     Ok(())
 }
 
-fn original_file_hash(path: &Path, existed: bool) -> Option<String> {
-    if existed {
-        file_hash(path)
-    } else {
-        None
+fn original_file_hash(path: &Path, existed: bool) -> AppResult<Option<String>> {
+    if !existed {
+        return Ok(None);
     }
+    let hash = checked_file_hash(path)?
+        .ok_or_else(|| AppError::Message("事务中的原始文件已丢失，无法回滚".into()))?;
+    Ok(Some(hash))
+}
+
+fn check_transaction_files(transaction: &ProviderSwitchTransactionRow) -> AppResult<()> {
+    let home = Path::new(&transaction.codex_home);
+    crate::discovery::check_home_path(home).map_err(AppError::InvalidPath)?;
+    let current = checked_file_hash(&home.join("config.toml"))?;
+    let before = original_file_hash(
+        Path::new(&transaction.config_backup_path),
+        transaction.config_existed,
+    )?;
+    if current != before && current.as_deref() != Some(&transaction.expected_config_sha256) {
+        return Err(AppError::Message(
+            "config.toml 已被其他内容修改，不能覆盖；切换事务已保留".into(),
+        ));
+    }
+    ensure_auth_is_original_or_target(transaction, &home.join("auth.json"))?;
+    if let Some(change) = &transaction.agents_change {
+        ensure_agents_is_original_or_target(&home.join("AGENTS.md"), change)?;
+    }
+    Ok(())
 }
 
 fn ensure_auth_is_original_or_target(
     transaction: &ProviderSwitchTransactionRow,
     auth_path: &Path,
 ) -> AppResult<()> {
-    let current = file_hash(auth_path);
+    let current = checked_file_hash(auth_path)?;
     let original = original_file_hash(
         Path::new(&transaction.auth_backup_path),
         transaction.auth_existed,
-    );
+    )?;
     let target = transaction.expected_auth_sha256.clone();
     if current != original && current != target {
         return Err(AppError::Message(
@@ -722,7 +666,6 @@ pub fn poll_official_snapshots(data_dir: &Path) -> AppResult<()> {
         let Ok(_lock) = acquire_home_lock(data_dir, &profile.id) else {
             continue;
         };
-        ensure_required_main_config_locked(&profile.home_path())?;
         capture_official_snapshot_locked(data_dir, &store, &profile)?;
     }
     Ok(())
@@ -806,6 +749,7 @@ fn refresh_watched_homes(
     let next_profiles = store
         .list_active_profiles()?
         .into_iter()
+        .filter(|profile| profile.home_path().is_dir())
         .map(|profile| (normalized_path(&profile.home_path()), profile))
         .collect::<HashMap<_, _>>();
     let next_homes = next_profiles.keys().cloned().collect::<HashSet<_>>();
@@ -865,12 +809,23 @@ fn capture_official_snapshot_locked(
     store: &Store,
     profile: &Profile,
 ) -> AppResult<()> {
+    check_profile_path(profile)?;
     let auth_path = profile.home_path().join("auth.json");
     let bytes = match read_stable_file(&auth_path)? {
         Some(bytes) => bytes,
         None => return Ok(()),
     };
-    if !is_oauth_auth(&bytes) {
+    save_official_snapshot(data_dir, store, profile, &bytes)
+}
+
+fn save_official_snapshot(
+    data_dir: &Path,
+    store: &Store,
+    profile: &Profile,
+    bytes: &[u8],
+) -> AppResult<()> {
+    let auth_path = profile.home_path().join("auth.json");
+    if !is_oauth_auth(bytes) {
         return Ok(());
     }
     let snapshot_dir = data_dir
@@ -878,7 +833,7 @@ fn capture_official_snapshot_locked(
         .join(path_hash(&profile.home_path()));
     fs::create_dir_all(&snapshot_dir)?;
     let snapshot_path = snapshot_dir.join("auth.json");
-    let source_sha256 = digest(&bytes);
+    let source_sha256 = digest(bytes);
     let source_modified_at = fs::metadata(&auth_path)
         .and_then(|metadata| metadata.modified())
         .ok()
@@ -891,7 +846,7 @@ fn capture_official_snapshot_locked(
         None => true,
     };
     if should_write {
-        write_atomic(&snapshot_path, &bytes)?;
+        write_atomic(&snapshot_path, bytes)?;
         if let Err(error) = set_snapshot_permissions(&snapshot_dir, &snapshot_path) {
             let _ = fs::remove_file(&snapshot_path);
             return Err(error);
@@ -945,14 +900,12 @@ fn read_for_profile(
     profile: &Profile,
     provider_id: &str,
 ) -> AppResult<ProviderConfigView> {
+    check_profile_path(profile)?;
     let home = profile.home_path();
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let config_bytes = read_optional(&config_path)?;
-    let config_text = String::from_utf8_lossy(&config_bytes);
-    let parsed = config_text
-        .parse::<toml::Value>()
-        .map_err(|error| AppError::Message(format!("config.toml 解析失败: {error}")))?;
+    let parsed = main_values(&config_bytes);
     let provider = parsed
         .get("model_providers")
         .and_then(|value| value.get(provider_id));
@@ -995,7 +948,10 @@ fn read_for_profile(
     let config_key = provider
         .and_then(|value| value.get("experimental_bearer_token"))
         .and_then(toml::Value::as_str);
-    let current_provider = top_level_provider(&parsed).unwrap_or_default();
+    let configured_provider = top_level_provider(&parsed);
+    let current_provider = configured_provider
+        .as_deref()
+        .unwrap_or(&profile.provider_id);
     let is_current = current_provider.eq_ignore_ascii_case(provider_id);
     let match_database = row
         .as_ref()
@@ -1015,33 +971,44 @@ fn read_for_profile(
     } else {
         "missing"
     };
-    let configured =
-        provider_id.eq_ignore_ascii_case(OFFICIAL_ID) || row.is_some() || provider.is_some();
-    let has_pending_changes = row.as_ref().is_some_and(|value| {
-        provider
-            .and_then(|item| item.get("name"))
-            .and_then(toml::Value::as_str)
-            != Some(provider_id)
-            || provider
-                .and_then(|item| item.get("base_url"))
+    let official = provider_id.eq_ignore_ascii_case(OFFICIAL_ID);
+    let configured = official || row.is_some();
+    let can_switch = configured && !(official && snapshot_status == "conflict");
+    let has_pending_changes = if official {
+        is_current
+            && can_switch
+            && (parsed.as_table().is_some_and(|table| table.is_empty())
+                || (!oauth && snapshot_status == "available"))
+    } else {
+        row.as_ref().is_some_and(|value| {
+            provider
+                .and_then(|item| item.get("name"))
                 .and_then(toml::Value::as_str)
-                != Some(value.base_url.as_str())
-            || provider
-                .and_then(|item| item.get("wire_api"))
-                .and_then(toml::Value::as_str)
-                != Some(RESPONSES_WIRE_API)
-            || provider
-                .and_then(|item| item.get("requires_openai_auth"))
-                .and_then(toml::Value::as_bool)
-                != Some(value.requires_openai_auth)
-            || provider
-                .and_then(|item| item.get("experimental_bearer_token"))
-                .and_then(toml::Value::as_str)
-                != Some(value.api_key.as_str())
-    });
-    let can_switch = auth_storage == "file"
-        && (provider_id.eq_ignore_ascii_case(OFFICIAL_ID) || row.is_some())
-        && !(provider_id.eq_ignore_ascii_case(OFFICIAL_ID) && snapshot_status == "conflict");
+                != Some(provider_id)
+                || provider
+                    .and_then(|item| item.get("base_url"))
+                    .and_then(toml::Value::as_str)
+                    != Some(value.base_url.as_str())
+                || provider
+                    .and_then(|item| item.get("wire_api"))
+                    .and_then(toml::Value::as_str)
+                    != Some(RESPONSES_WIRE_API)
+                || provider
+                    .and_then(|item| item.get("requires_openai_auth"))
+                    .and_then(toml::Value::as_bool)
+                    != Some(value.requires_openai_auth)
+                || provider
+                    .and_then(|item| item.get("experimental_bearer_token"))
+                    .and_then(toml::Value::as_str)
+                    != Some(value.api_key.as_str())
+                || (is_current
+                    && (configured_provider.as_deref() != Some(provider_id)
+                        || !match_database
+                        || auth_storage != FILE_AUTH_STORE
+                        || parsed.get("disable_response_storage").is_none()
+                        || parsed.get("service_tier").is_none()))
+        })
+    };
     Ok(ProviderConfigView {
         profile_id: profile.id.clone(),
         provider_id: provider_id.to_string(),
@@ -1069,66 +1036,6 @@ fn read_for_profile(
         has_pending_changes,
         config_fingerprint: digest(&config_bytes),
     })
-}
-
-fn ensure_profile_provider(
-    store: &Store,
-    mut profile: Profile,
-    provider_id: &str,
-    config_path: &Path,
-) -> AppResult<()> {
-    if !profile
-        .providers
-        .iter()
-        .any(|provider| provider.id == provider_id)
-    {
-        profile.providers.push(DiscoveredProvider {
-            id: provider_id.to_string(),
-            source_file: config_path.to_string_lossy().to_string(),
-            active: false,
-        });
-        profile.updated_at = Utc::now().to_rfc3339();
-        store.refresh_discovered_profile(&profile)?;
-    }
-    Ok(())
-}
-
-fn validate_saved_provider_definition(
-    config_path: &Path,
-    provider_id: &str,
-    expected: &ProviderConfigRow,
-    previous_current_provider: &str,
-) -> AppResult<()> {
-    let bytes = fs::read(config_path)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|error| AppError::Message(format!("config.toml 不是有效 UTF-8: {error}")))?;
-    let parsed = text
-        .parse::<toml::Value>()
-        .map_err(|error| AppError::Message(format!("config.toml 写入后解析失败: {error}")))?;
-    if top_level_provider(&parsed).unwrap_or_default() != previous_current_provider {
-        return Err(AppError::Message(
-            "保存供应商时当前 model_provider 被意外改变".into(),
-        ));
-    }
-    let provider = parsed
-        .get("model_providers")
-        .and_then(|value| value.get(provider_id))
-        .ok_or_else(|| AppError::Message("供应商配置写入后未找到目标 section".into()))?;
-    let matches = provider.get("name").and_then(toml::Value::as_str)
-        == Some(expected.provider_id.as_str())
-        && provider.get("base_url").and_then(toml::Value::as_str)
-            == Some(expected.base_url.as_str())
-        && provider.get("wire_api").and_then(toml::Value::as_str) == Some(RESPONSES_WIRE_API)
-        && provider
-            .get("requires_openai_auth")
-            .and_then(toml::Value::as_bool)
-            == Some(expected.requires_openai_auth);
-    if !matches {
-        return Err(AppError::Message(
-            "供应商配置写入后字段一致性校验失败".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn validate_provider_id(value: &str) -> AppResult<()> {
@@ -1191,9 +1098,13 @@ fn is_oauth_auth(bytes: &[u8]) -> bool {
 }
 
 fn read_optional(path: &Path) -> AppResult<Vec<u8>> {
+    Ok(read_file(path)?.unwrap_or_default())
+}
+
+fn read_file(path: &Path) -> AppResult<Option<Vec<u8>>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -1203,11 +1114,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
         fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
-    let mut file = File::create(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
-    if let Err(error) = replace_file(&temp, path) {
+    if let Err(error) = written.and_then(|_| replace_file(&temp, path)) {
         let _ = fs::remove_file(&temp);
         return Err(error.into());
     }
@@ -1263,23 +1176,9 @@ fn restore_transaction(transaction: &ProviderSwitchTransactionRow) -> AppResult<
     let home = Path::new(&transaction.codex_home);
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
+    check_transaction_files(transaction)?;
     if let Some(change) = &transaction.agents_change {
         let agents_path = home.join("AGENTS.md");
-        // Check all files before rollback so external edits are never overwritten.
-        ensure_agents_is_original_or_target(&agents_path, change)?;
-        let original_config = original_file_hash(
-            Path::new(&transaction.config_backup_path),
-            transaction.config_existed,
-        );
-        let current_config = checked_file_hash(&config_path)?;
-        if current_config != original_config
-            && current_config.as_deref() != Some(&transaction.expected_config_sha256)
-        {
-            return Err(AppError::Message(
-                "config.toml 已被其他内容修改，不能覆盖；切换事务已保留".into(),
-            ));
-        }
-        ensure_auth_is_original_or_target(transaction, &auth_path)?;
         if checked_file_hash(&agents_path)? != change.original_sha256 {
             if let Some(hash) = &change.original_sha256 {
                 let backup = read_and_verify(Path::new(&change.backup_path), hash, "规则备份")?;
@@ -1293,29 +1192,31 @@ fn restore_transaction(transaction: &ProviderSwitchTransactionRow) -> AppResult<
             return Err(AppError::Message("AGENTS.md 回滚校验失败".into()));
         }
     }
-    if transaction.config_existed {
-        let backup = Path::new(&transaction.config_backup_path);
-        if !backup.is_file() {
-            return Err(AppError::Message(
-                "事务中的 config.toml 原始文件已丢失，无法回滚".into(),
-            ));
+    for (path, backup, existed) in [
+        (
+            &config_path,
+            &transaction.config_backup_path,
+            transaction.config_existed,
+        ),
+        (
+            &auth_path,
+            &transaction.auth_backup_path,
+            transaction.auth_existed,
+        ),
+    ] {
+        let original = original_file_hash(Path::new(backup), existed)?;
+        if checked_file_hash(path)? == original {
+            continue;
         }
-        write_atomic(&config_path, &fs::read(backup)?)?;
-    } else if config_path.exists() {
-        fs::remove_file(&config_path)?;
-        sync_parent(&config_path)?;
-    }
-    if transaction.auth_existed {
-        let backup = Path::new(&transaction.auth_backup_path);
-        if !backup.is_file() {
-            return Err(AppError::Message(
-                "事务中的 auth.json 原始文件已丢失，无法回滚".into(),
-            ));
+        if let Some(hash) = original.as_deref() {
+            write_atomic(path, &read_and_verify(Path::new(backup), hash, "原始文件")?)?;
+        } else {
+            fs::remove_file(path)?;
+            sync_parent(path)?;
         }
-        write_atomic(&auth_path, &fs::read(backup)?)?;
-    } else if auth_path.exists() {
-        fs::remove_file(&auth_path)?;
-        sync_parent(&auth_path)?;
+        if checked_file_hash(path)? != original {
+            return Err(AppError::Message("配置文件回滚校验失败".into()));
+        }
     }
     Ok(())
 }
@@ -1329,12 +1230,8 @@ fn read_and_verify(path: &Path, expected: &str, label: &str) -> AppResult<Vec<u8
     Ok(bytes)
 }
 
-fn file_hash(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|bytes| digest(&bytes))
-}
-
 fn verify_file_hash(path: &Path, expected: &str, label: &str) -> AppResult<()> {
-    let actual = file_hash(path)
+    let actual = checked_file_hash(path)?
         .ok_or_else(|| AppError::Message(format!("{label} 重新读取失败或文件不存在")))?;
     if actual != expected {
         return Err(AppError::Message(format!("{label} 写入后校验失败")));
@@ -1356,58 +1253,42 @@ pub(crate) fn acquire_home_lock(data_dir: &Path, profile_id: &str) -> AppResult<
     Ok(file)
 }
 
-fn upsert_provider_section(
-    content: &str,
-    provider_id: &str,
-    row: &ProviderConfigRow,
-    include_api_key: bool,
-) -> AppResult<String> {
-    let mut document = parse_document(content)?;
-    if document.get("model_providers").is_none() {
-        let mut providers = Table::new();
-        providers.set_implicit(true);
-        document
-            .as_table_mut()
-            .insert("model_providers", Item::Table(providers));
+fn provider_table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike {
+    if !parent.get(key).is_some_and(Item::is_table_like) {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        parent.insert(key, Item::Table(table));
     }
-    let providers = document["model_providers"]
-        .as_table_mut()
-        .ok_or_else(|| AppError::Message("config.toml 中 model_providers 不是有效配置表".into()))?;
-    if providers.iter().all(|(_, item)| item.is_table()) {
-        providers.set_implicit(true);
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .expect("provider table")
+}
+
+fn upsert_provider_section(document: &mut DocumentMut, row: &ProviderConfigRow) {
+    if let Some(parent) = document
+        .get_mut("model_providers")
+        .and_then(Item::as_table_mut)
+    {
+        let has_comments = [parent.decor().prefix(), parent.decor().suffix()]
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| raw.as_str())
+            .any(|s| s.contains('#'));
+        if !has_comments && parent.iter().all(|(_, item)| item.is_table()) {
+            parent.set_implicit(true);
+        }
     }
-    if providers.get(provider_id).is_none() {
-        providers.insert(provider_id, Item::Table(Table::new()));
-    }
-    let provider = providers[provider_id].as_table_mut().ok_or_else(|| {
-        AppError::Message(format!(
-            "config.toml 中 model_providers.{provider_id} 不是有效配置表"
-        ))
-    })?;
+    let providers = provider_table(document.as_table_mut(), "model_providers");
+    let provider = provider_table(providers, &row.provider_id);
     set_string_value(provider, "name", &row.provider_id);
     set_string_value(provider, "base_url", &row.base_url);
     set_string_value(provider, "wire_api", RESPONSES_WIRE_API);
     set_bool_value(provider, "requires_openai_auth", row.requires_openai_auth);
-    if include_api_key {
-        set_string_value(provider, "experimental_bearer_token", &row.api_key);
-    }
-    Ok(document.to_string())
+    set_string_value(provider, "experimental_bearer_token", &row.api_key);
 }
 
-fn set_top_level_provider(content: &str, provider_id: &str) -> AppResult<String> {
-    let mut document = parse_document(content)?;
-    if document
-        .get("model_provider")
-        .and_then(Item::as_str)
-        .is_some_and(|current| current == provider_id)
-    {
-        return Ok(content.to_string());
-    }
-    set_string_value(document.as_table_mut(), "model_provider", provider_id);
-    Ok(document.to_string())
-}
-
-fn set_string_value(table: &mut Table, key: &str, new_value: &str) {
+fn set_string_value(table: &mut dyn TableLike, key: &str, new_value: &str) {
     if table
         .get(key)
         .and_then(Item::as_str)
@@ -1418,7 +1299,7 @@ fn set_string_value(table: &mut Table, key: &str, new_value: &str) {
     insert_preserving_value_decor(table, key, value(new_value));
 }
 
-fn set_bool_value(table: &mut Table, key: &str, new_value: bool) {
+fn set_bool_value(table: &mut dyn TableLike, key: &str, new_value: bool) {
     if table
         .get(key)
         .and_then(Item::as_bool)
@@ -1429,7 +1310,7 @@ fn set_bool_value(table: &mut Table, key: &str, new_value: bool) {
     insert_preserving_value_decor(table, key, value(new_value));
 }
 
-fn insert_preserving_value_decor(table: &mut Table, key: &str, mut item: Item) {
+fn insert_preserving_value_decor(table: &mut dyn TableLike, key: &str, mut item: Item) {
     let decor = table
         .get(key)
         .and_then(Item::as_value)
@@ -1437,16 +1318,12 @@ fn insert_preserving_value_decor(table: &mut Table, key: &str, mut item: Item) {
     if let (Some(decor), Some(value)) = (decor, item.as_value_mut()) {
         *value.decor_mut() = decor;
     }
-    table.insert(key, item);
-}
-
-fn parse_document(content: &str) -> AppResult<DocumentMut> {
-    if content.trim().is_empty() {
-        return Ok(DocumentMut::new());
+    // Replacing the whole entry drops comments attached to the key.
+    if let Some(existing) = table.get_mut(key) {
+        *existing = item;
+    } else {
+        table.insert(key, item);
     }
-    content
-        .parse::<DocumentMut>()
-        .map_err(|error| AppError::Message(format!("config.toml 解析失败: {error}")))
 }
 
 fn mask_key(value: &str) -> String {
@@ -1598,6 +1475,24 @@ mod tests {
         }
     }
 
+    fn applied_config(content: &str, row: &ProviderConfigRow) -> String {
+        let mut document = main_document(content.as_bytes());
+        set_main_fields(&mut document, &row.provider_id);
+        upsert_provider_section(&mut document, row);
+        document.to_string()
+    }
+
+    fn apply_official(data_dir: &Path, home: &Path) {
+        fs::create_dir_all(data_dir).unwrap();
+        let store = Store::open(data_dir).unwrap();
+        if store.list_profiles().unwrap().is_empty() {
+            store
+                .insert_profile(&test_profile(home, "profile", OFFICIAL_ID))
+                .unwrap();
+        }
+        switch(data_dir, &store, "profile", OFFICIAL_ID).unwrap();
+    }
+
     #[test]
     fn adds_missing_required_fields_to_primary_config() {
         let temp = tempfile::tempdir().unwrap();
@@ -1610,7 +1505,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ensure_required_main_config(&data_dir, "profile", &home).unwrap());
+        apply_official(&data_dir, &home);
 
         let content = fs::read_to_string(home.join("config.toml")).unwrap();
         let parsed = content.parse::<toml::Value>().unwrap();
@@ -1639,7 +1534,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ensure_required_main_config(&data_dir, "profile", &home).unwrap());
+        apply_official(&data_dir, &home);
 
         let first = fs::read(home.join("config.toml")).unwrap();
         let parsed = std::str::from_utf8(&first)
@@ -1662,7 +1557,7 @@ mod tests {
         );
         assert_eq!(parsed["custom"]["service_tier"].as_str(), Some("nested"));
 
-        assert!(!ensure_required_main_config(&data_dir, "profile", &home).unwrap());
+        apply_official(&data_dir, &home);
         assert_eq!(fs::read(home.join("config.toml")).unwrap(), first);
     }
 
@@ -1678,7 +1573,7 @@ mod tests {
         )
         .unwrap();
 
-        ensure_required_main_config(&data_dir, "profile", &home).unwrap();
+        apply_official(&data_dir, &home);
 
         let parsed = fs::read_to_string(home.join("config.toml"))
             .unwrap()
@@ -1710,10 +1605,9 @@ mod tests {
 
     #[test]
     fn updates_primary_provider_without_removing_unknown_fields() {
-        let content = "# keep\nmodel_provider = \"openai\"\n\n[model_providers.foo]\nbase_url = \"https://old\"\nunknown = 1\n\n[mcp]\n";
-        let result = upsert_provider_section(
+        let content = "# keep\nmodel_provider = \"openai\" # attached\n\n[model_providers.foo]\nbase_url = \"https://old\"\nunknown = 1\n\n[mcp]\n";
+        let result = applied_config(
             content,
-            "foo",
             &ProviderConfigRow {
                 profile_id: "profile".into(),
                 provider_id: "foo".into(),
@@ -1724,11 +1618,10 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
             },
-            false,
-        )
-        .unwrap();
+        );
         assert!(result.contains("# keep"));
         assert!(result.contains("unknown = 1"));
+        assert!(result.contains("# attached"));
         assert!(result.contains("name = \"foo\""));
         assert!(result.contains("base_url = \"https://new\""));
         assert!(result.contains("[mcp]"));
@@ -1738,13 +1631,7 @@ mod tests {
     #[test]
     fn removes_redundant_explicit_provider_parent_header() {
         let content = "[model_providers]\n\n[model_providers.foo]\nbase_url = \"https://old\"\n";
-        let result = upsert_provider_section(
-            content,
-            "foo",
-            &test_provider_row("profile", "foo", "sk-test"),
-            false,
-        )
-        .unwrap();
+        let result = applied_config(content, &test_provider_row("profile", "foo", "sk-test"));
 
         assert!(!result.lines().any(|line| line == "[model_providers]"));
         assert!(result.contains("[model_providers.foo]"));
@@ -1753,17 +1640,42 @@ mod tests {
     #[test]
     fn preserves_explicit_provider_parent_with_direct_fields() {
         let content = "[model_providers]\nunknown = \"keep\"\n";
-        let result = upsert_provider_section(
-            content,
-            "foo",
-            &test_provider_row("profile", "foo", "sk-test"),
-            false,
-        )
-        .unwrap();
+        let result = applied_config(content, &test_provider_row("profile", "foo", "sk-test"));
 
         assert!(result.lines().any(|line| line == "[model_providers]"));
         assert!(result.contains("unknown = \"keep\""));
         assert!(result.contains("[model_providers.foo]"));
+    }
+
+    #[test]
+    fn switching_from_relay_without_snapshot_removes_auth_and_preserves_relay_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let home = data.join("codex-home");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(data).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", "relay"))
+            .unwrap();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        fs::write(
+            &config,
+            "model_provider = 'relay'\n[model_providers.relay]\nbase_url = 'https://relay.invalid/v1'\n",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            fs::write(&auth, br#"{"OPENAI_API_KEY":"test-relay-key"}"#).unwrap();
+            switch(data, &store, "profile", OFFICIAL_ID).unwrap();
+            let values = main_values(&fs::read(&config).unwrap());
+            assert_eq!(values["model_provider"].as_str(), Some(OFFICIAL_ID));
+            assert_eq!(
+                values["model_providers"]["relay"]["base_url"].as_str(),
+                Some("https://relay.invalid/v1")
+            );
+            assert!(!auth.exists());
+            assert!(store.get_official_snapshot("profile").unwrap().is_none());
+        }
     }
 
     #[test]
@@ -1818,7 +1730,7 @@ mod tests {
         let added = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(added.contains("model_provider = \"openai\""));
         let added_config = added.parse::<toml::Value>().unwrap();
-        assert!(added_config["model_providers"].get("711EV").is_some());
+        assert!(added_config.get("model_providers").is_none());
         assert!(!added.contains("experimental_bearer_token"));
 
         switch(&data_dir, &store, "profile", "711EV").unwrap();
@@ -1837,6 +1749,14 @@ mod tests {
         let official = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(official.contains("model_provider = \"openai\""));
         assert!(official.contains("experimental_bearer_token = \"sk-test-provider-key\""));
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), official_auth);
+        fs::remove_file(home.join("auth.json")).unwrap();
+        assert!(
+            read(&data_dir, &store, "profile", OFFICIAL_ID)
+                .unwrap()
+                .has_pending_changes
+        );
+        switch(&data_dir, &store, "profile", OFFICIAL_ID).unwrap();
         assert_eq!(fs::read(home.join("auth.json")).unwrap(), official_auth);
     }
 
@@ -1960,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_official_snapshot_blocks_restore_after_required_config_normalization() {
+    fn corrupted_official_snapshot_blocks_restore_without_touching_either_file() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
         let home = temp.path().join("home");
@@ -1988,16 +1908,7 @@ mod tests {
         assert!(!view.can_switch);
         let error = switch(&data_dir, &store, "profile", OFFICIAL_ID).unwrap_err();
         assert!(error.to_string().contains("完整性校验失败"));
-        let config = fs::read_to_string(home.join("config.toml")).unwrap();
-        let parsed = config.parse::<toml::Value>().unwrap();
-        assert_eq!(parsed["model_provider"].as_str(), Some("relay"));
-        assert_eq!(
-            parsed["cli_auth_credentials_store"].as_str(),
-            Some(FILE_AUTH_STORE)
-        );
-        assert_eq!(parsed["disable_response_storage"].as_bool(), Some(true));
-        assert_eq!(parsed["service_tier"].as_str(), Some(DEFAULT_SERVICE_TIER));
-        assert_ne!(fs::read(home.join("config.toml")).unwrap(), config_before);
+        assert_eq!(fs::read(home.join("config.toml")).unwrap(), config_before);
         assert_eq!(fs::read(home.join("auth.json")).unwrap(), auth_before);
     }
 
@@ -2428,5 +2339,180 @@ mod tests {
 
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(&normalized));
+    }
+
+    #[test]
+    fn applying_repairs_missing_and_broken_files_without_mutating_on_save_or_poll() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&data).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", "relay"))
+            .unwrap();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        let cases: &[(Option<&[u8]>, Option<&[u8]>)] = &[
+            (None, None),
+            (Some(b"model = 'keep'\n"), None),
+            (None, Some(br#"{"OPENAI_API_KEY":"stale"}"#)),
+            (Some(b""), Some(b"")),
+            (Some(b"[invalid"), Some(b"{broken")),
+            (Some(b"\xff\xfe"), Some(b"invalid")),
+        ];
+        for &(original_config, original_auth) in cases {
+            for (path, bytes) in [(&config, original_config), (&auth, original_auth)] {
+                if let Some(bytes) = bytes {
+                    fs::write(path, bytes).unwrap();
+                } else if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            let saved = save(
+                &data,
+                &store,
+                ProviderConfigInput {
+                    profile_id: "profile".into(),
+                    provider_id: "relay".into(),
+                    base_url: Some("https://relay.example/v1".into()),
+                    api_key: Some("temporary-test-key".into()),
+                    template: None,
+                },
+            )
+            .unwrap();
+            assert!(saved.can_switch && saved.has_pending_changes);
+            poll_official_snapshots(&data).unwrap();
+            assert_eq!(read_file(&config).unwrap().as_deref(), original_config);
+            assert_eq!(read_file(&auth).unwrap().as_deref(), original_auth);
+            switch(&data, &store, "profile", "relay").unwrap();
+            let value = main_values(&fs::read(&config).unwrap());
+            if original_config.is_some_and(|v| v.starts_with(b"model =")) {
+                assert_eq!(value["model"].as_str(), Some("keep"));
+            }
+            assert_eq!(value["model_provider"].as_str(), Some("relay"));
+            assert_eq!(value["cli_auth_credentials_store"].as_str(), Some("file"));
+            assert_eq!(value["service_tier"].as_str(), Some("fast"));
+            assert_eq!(value["disable_response_storage"].as_bool(), Some(true));
+            assert_eq!(
+                value["model_providers"]["relay"]["experimental_bearer_token"].as_str(),
+                Some("temporary-test-key")
+            );
+            assert_eq!(
+                serde_json::from_slice::<JsonValue>(&fs::read(&auth).unwrap()).unwrap(),
+                json!({"OPENAI_API_KEY":"temporary-test-key"})
+            );
+            let view = read(&data, &store, "profile", "relay").unwrap();
+            assert!(view.active_key_files_match_database && !view.has_pending_changes);
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+        }
+        fs::write(&auth, br#"{"OPENAI_API_KEY":"stale"}"#).unwrap();
+        assert!(
+            read(&data, &store, "profile", "relay")
+                .unwrap()
+                .has_pending_changes
+        );
+        switch(&data, &store, "profile", "relay").unwrap();
+        assert!(
+            !read(&data, &store, "profile", "relay")
+                .unwrap()
+                .has_pending_changes
+        );
+        switch(&data, &store, "profile", OFFICIAL_ID).unwrap();
+        assert!(!auth.exists());
+        assert_eq!(
+            main_values(&fs::read(config).unwrap())["model_provider"].as_str(),
+            Some(OFFICIAL_ID)
+        );
+    }
+
+    #[test]
+    fn repairs_provider_tables_locally_and_preserves_inline_settings() {
+        let row = test_provider_row("profile", "foo", "temporary-key");
+        for fields in [
+            "model_providers = { other = { name = 'other' } }",
+            "model_providers = { foo = { custom = 8 }, other = { name = 'other' } }",
+            "model_providers = { foo = 123, other = { name = 'other' } }",
+            "[model_providers]\nfoo = 'broken'\n[model_providers.other]\nname = 'other'",
+            "[model_providers]\nfoo = { custom = 8 }\nother = { name = 'other' }",
+            "model_providers = 'broken'",
+            "# provider note\n[model_providers] # table note\n[model_providers.foo]\nname = 'old'",
+        ] {
+            let original = format!("\u{feff}# preserved\nmodel = 'own-model'\nservice_tier = 'flex'\ndisable_response_storage = false\n{fields}\n[mcp_servers.mine]\ncommand = 'keep'\n");
+            let result = applied_config(&original, &row);
+            let parsed = result.parse::<toml::Value>().unwrap();
+            assert!(result.contains("# preserved"));
+            if fields.contains("provider note") {
+                assert!(result.contains("# provider note") && result.contains("# table note"));
+            }
+            assert_eq!(parsed["model"].as_str(), Some("own-model"));
+            assert_eq!(parsed["service_tier"].as_str(), Some("flex"));
+            assert_eq!(parsed["disable_response_storage"].as_bool(), Some(false));
+            assert_eq!(
+                parsed["mcp_servers"]["mine"]["command"].as_str(),
+                Some("keep")
+            );
+            let providers = &parsed["model_providers"];
+            assert_eq!(providers["foo"]["wire_api"].as_str(), Some("responses"));
+            if fields.contains("other") {
+                assert_eq!(providers["other"]["name"].as_str(), Some("other"));
+            }
+            if fields.contains("custom") {
+                assert_eq!(providers["foo"]["custom"].as_integer(), Some(8));
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_non_file_target_before_changing_the_other_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join("auth.json")).unwrap();
+        fs::write(home.join("config.toml"), b"model = 'keep'").unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", OFFICIAL_ID))
+            .unwrap();
+        assert!(switch(temp.path(), &store, "profile", OFFICIAL_ID).is_err());
+        assert_eq!(
+            fs::read(home.join("config.toml")).unwrap(),
+            b"model = 'keep'"
+        );
+        assert!(home.join("auth.json").is_dir());
+        assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_auth_restores_missing_or_invalid_config_without_leaving_a_partial_switch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        fs::write(&auth, b"previous").unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", OFFICIAL_ID))
+            .unwrap();
+        store
+            .upsert_provider_config(&test_provider_row("profile", "relay", "test-key"))
+            .unwrap();
+        let _locked = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&auth)
+            .unwrap();
+        for before in [None, Some(b"[broken".as_slice())] {
+            if let Some(bytes) = before {
+                fs::write(&config, bytes).unwrap();
+            }
+            assert!(switch(temp.path(), &store, "profile", "relay").is_err());
+            assert_eq!(read_file(&config).unwrap().as_deref(), before);
+            assert_eq!(fs::read(&auth).unwrap(), b"previous");
+            assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+        }
     }
 }

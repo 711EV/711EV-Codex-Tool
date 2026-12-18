@@ -9,9 +9,7 @@ import type {
   ProviderConfigTemplate,
   ProviderConfigView,
   ProviderBucket,
-  ProviderSessionRecord,
   ProviderWorkspaceSnapshot,
-  ReplicationPreview,
   ReplicationResult,
   UpdateSyncPreview,
 } from "../types";
@@ -21,11 +19,8 @@ const PROVIDER_SWITCH_MIN_MS = 500;
 export const useWorkspaceStore = defineStore("workspace", () => {
   const appState = ref<AppState | null>(null);
   const providerBuckets = ref<ProviderBucket[]>([]);
-  const providerSessions = ref<ProviderSessionRecord[]>([]);
   const activeProfileId = ref<string | null>(null);
   const selectedProviderId = ref<string | null>(null);
-  const selectedThreadIds = ref<string[]>([]);
-  const search = ref("");
   const initializing = ref(true);
   const loading = ref(false);
   const providerSwitching = ref(false);
@@ -42,7 +37,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   const providerConfigSaving = ref(false);
   const providerConfigSwitching = ref(false);
 
-  const profiles = computed(() => appState.value?.profiles.filter((profile) => profile.discoveryState === "active") ?? []);
+  const profiles = computed(() => appState.value?.profiles.filter((profile) => profile.discoveryState === "active" || profile.discoveryState === "pending") ?? []);
   const activeProfile = computed(() =>
     profiles.value.find((profile) => profile.id === activeProfileId.value),
   );
@@ -53,23 +48,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     providerBuckets.value.find((provider) => provider.isCurrent),
   );
   const currentProviderId = computed(() => currentProvider.value?.providerId ?? null);
-  const filteredSessions = computed(() => {
-    const term = search.value.trim().toLocaleLowerCase();
-    if (!term) return providerSessions.value;
-    return providerSessions.value.filter((session) =>
-      [session.title, session.cwd, session.threadId, session.eligibilityReason]
-        .filter(Boolean)
-        .some((value) => value!.toLocaleLowerCase().includes(term)),
-    );
-  });
-  const selectedSessions = computed(() => {
-    const selected = new Set(selectedThreadIds.value);
-    return providerSessions.value.filter((session) => selected.has(session.threadId));
-  });
-  const selectableSessions = computed(() =>
-    filteredSessions.value.filter((session) => session.eligibility === "eligible"),
-  );
-
   async function initialize() {
     initializing.value = true;
     loading.value = true;
@@ -91,7 +69,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   async function refreshProviders() {
     if (!activeProfileId.value) {
       providerBuckets.value = [];
-      providerSessions.value = [];
       selectedProviderId.value = null;
       providerConfig.value = null;
       return;
@@ -113,8 +90,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
 
   async function refreshSessions(showLoading = true) {
     if (!activeProfileId.value || !selectedProviderId.value) {
-      providerSessions.value = [];
-      selectedThreadIds.value = [];
       return;
     }
     if (showLoading) loading.value = true;
@@ -135,13 +110,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function applyProviderWorkspace(snapshot: ProviderWorkspaceSnapshot) {
     providerBuckets.value = snapshot.providerBuckets;
     selectedProviderId.value = snapshot.selectedProviderId;
-    providerSessions.value = snapshot.providerSessions;
-    const available = new Set(
-      providerSessions.value
-        .filter((session) => session.eligibility === "eligible")
-        .map((session) => session.threadId),
-    );
-    selectedThreadIds.value = selectedThreadIds.value.filter((id) => available.has(id));
   }
 
   async function loadProviderConfig() {
@@ -195,6 +163,11 @@ export const useWorkspaceStore = defineStore("workspace", () => {
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
       const result = await backend.providerSwitch(activeProfileId.value, providerId);
+      const profile = profiles.value.find((entry) => entry.id === result.profileId);
+      if (profile) {
+        profile.discoveryState = "active";
+        profile.providerId = result.providerId;
+      }
       await refreshProviders();
       return result;
     } catch (reason) {
@@ -212,7 +185,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   async function selectProfile(profileId: string) {
     activeProfileId.value = profileId;
     selectedProviderId.value = null;
-    selectedThreadIds.value = [];
     await refreshProviders();
   }
 
@@ -222,7 +194,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     const startedAt = Date.now();
     providerSwitching.value = true;
     selectedProviderId.value = providerId;
-    selectedThreadIds.value = [];
     try {
       await nextTick();
       if (typeof requestAnimationFrame === "function") {
@@ -238,23 +209,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     }
   }
 
-  function toggleThread(threadId: string) {
-    const session = providerSessions.value.find((item) => item.threadId === threadId);
-    if (!session || session.eligibility !== "eligible") return;
-    selectedThreadIds.value = selectedThreadIds.value.includes(threadId)
-      ? selectedThreadIds.value.filter((id) => id !== threadId)
-      : [...selectedThreadIds.value, threadId];
-  }
-
-  function selectAllVisible() {
-    const visible = selectableSessions.value.map((session) => session.threadId);
-    const selected = new Set(selectedThreadIds.value);
-    const allSelected = visible.length > 0 && visible.every((id) => selected.has(id));
-    selectedThreadIds.value = allSelected
-      ? selectedThreadIds.value.filter((id) => !visible.includes(id))
-      : [...new Set([...selectedThreadIds.value, ...visible])];
-  }
-
   async function discoverProfiles() {
     discovering.value = true;
     error.value = null;
@@ -265,7 +219,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       if (!profiles.value.some((profile) => profile.id === activeProfileId.value)) {
         activeProfileId.value = profiles.value[0]?.id ?? null;
         selectedProviderId.value = null;
-        selectedThreadIds.value = [];
         providerConfig.value = null;
       }
       await refreshProviders();
@@ -276,13 +229,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     } finally {
       discovering.value = false;
     }
-  }
-
-  async function previewReplication(): Promise<ReplicationPreview> {
-    if (!activeProfileId.value || selectedThreadIds.value.length === 0) {
-      throw new Error("请至少选择一条可复制会话");
-    }
-    return backend.replicationPreview(activeProfileId.value, selectedThreadIds.value);
   }
 
   async function previewArchivedCleanup(providerId = selectedProviderId.value ?? ""): Promise<ArchiveCleanupPreview> {
@@ -349,29 +295,6 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     }
   }
 
-  async function executeReplication(requestId: string, forceCloseClient = false) {
-    if (!activeProfileId.value) throw new Error("未选择 CODEX_HOME");
-    syncing.value = true;
-    error.value = null;
-    try {
-      const result = await backend.replicationExecute(
-        activeProfileId.value,
-        selectedThreadIds.value,
-        requestId,
-        forceCloseClient,
-      );
-      lastResult.value = result;
-      selectedThreadIds.value = [];
-      await refreshProviders();
-      return result;
-    } catch (reason) {
-      error.value = messageOf(reason);
-      throw reason;
-    } finally {
-      syncing.value = false;
-    }
-  }
-
   async function restartCodexClient(_forceCloseClient = false) {
     if (!activeProfileId.value) throw new Error("未选择 CODEX_HOME");
     restartingClient.value = true;
@@ -420,11 +343,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   return {
     appState,
     providerBuckets,
-    providerSessions,
     activeProfileId,
     selectedProviderId,
-    selectedThreadIds,
-    search,
     initializing,
     loading,
     providerSwitching,
@@ -445,23 +365,16 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     selectedProvider,
     currentProvider,
     currentProviderId,
-    filteredSessions,
-    selectedSessions,
-    selectableSessions,
     initialize,
     refreshProviders,
     refreshSessions,
     selectProfile,
     selectProvider,
-    toggleThread,
-    selectAllVisible,
     discoverProfiles,
     previewArchivedCleanup,
     cleanupArchivedSessions,
     previewInvalidChildCleanup,
     cleanupInvalidChildSessions,
-    previewReplication,
-    executeReplication,
     restartCodexClient,
     previewUpdatedSessions,
     syncUpdatedSessions,

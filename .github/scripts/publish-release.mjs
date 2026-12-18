@@ -20,6 +20,12 @@ const packageJson = JSON.parse(await readFile(path.join(projectRoot, "package.js
 const version = packageJson.version;
 const releaseHighlightsByVersion = new Map([
   [
+    "1.2.4",
+    `- 优化与 ChatGPT 客户端兼容性。
+- 移除内置会话恢复功能，改为提供恢复会话教程。
+- 优化用户体验。`,
+  ],
+  [
     "1.2.3",
     `- 新增生图功能。
 - 新增环境检测。

@@ -21,7 +21,7 @@ export interface Profile {
   providerId: string;
   appPath: string | null;
   discoverySource: string;
-  discoveryState: "active" | "unavailable";
+  discoveryState: "active" | "pending" | "unavailable";
   lastSeenAt: string | null;
   unavailableReason: string | null;
   providers: DiscoveredProvider[];
@@ -158,36 +158,6 @@ export interface ArchiveCleanupResult {
 
 export type InvalidChildCleanupPreview = ArchiveCleanupPreview;
 export type InvalidChildCleanupResult = ArchiveCleanupResult;
-
-export type ReplicationAction =
-  | "create_replica"
-  | "skip_already_replicated"
-  | "source_updated"
-  | "skip_current_provider"
-  | "skip_archived"
-  | "skip_internal"
-  | "invalid";
-
-export interface ReplicationPlanItem {
-  threadId: string;
-  title: string;
-  sourceProviderId: string;
-  action: ReplicationAction;
-  reason: string;
-  sourceSha256: string;
-  replicaThreadId: string | null;
-  sizeBytes: number;
-}
-
-export interface ReplicationPreview {
-  profileId: string;
-  targetProviderId: string;
-  items: ReplicationPlanItem[];
-  createCount: number;
-  skipCount: number;
-  invalidCount: number;
-  estimatedBytes: number;
-}
 
 export interface ReplicaResultItem {
   sourceThreadId: string;

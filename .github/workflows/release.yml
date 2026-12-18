@@ -103,7 +103,7 @@ jobs:
           if (@($installer).Count -ne 1) { throw "Expected one NSIS installer" }
           $signature = "$($installer.FullName).sig"
           if (-not (Test-Path -LiteralPath $signature)) { throw "Updater signature is missing" }
-          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          New-Item -ItemType Directory -Path release-assets | Out-Null
           $portableName = "711EV-Codex-Tool-$version-Windows-portable.exe"
           $installerName = "711EV-Codex-Tool-$version-Windows-setup.exe"
           Copy-Item "src-tauri/target/release/711EV-Codex-Tool.exe" "release-assets/$portableName"
@@ -123,7 +123,7 @@ jobs:
 
   build-macos:
     needs: prepare-release
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout source
         shell: bash
@@ -159,6 +159,9 @@ jobs:
       - run: npm exec vite -- build
       - run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        # Use a real directory for CODEX_HOME fixtures. The macOS /var prefix is a symlink.
+        env:
+          TMPDIR: ${{ runner.temp }}
       - name: Build universal macOS applications
         run: npm exec tauri -- build --target universal-apple-darwin --bundles app,dmg
         env:

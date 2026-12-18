@@ -15,25 +15,30 @@ struct FileSnapshot {
 }
 
 pub fn provider_is_eligible(config: &[u8]) -> Result<bool, String> {
-    let text = std::str::from_utf8(config).map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(config.strip_prefix(b"\xef\xbb\xbf").unwrap_or(config))
+        .map_err(|error| error.to_string())?;
     let document = text
         .parse::<DocumentMut>()
         .map_err(|error| error.to_string())?;
+    Ok(document_is_eligible(&document))
+}
+
+pub(crate) fn document_is_eligible(document: &DocumentMut) -> bool {
     let provider = document
         .get("model_provider")
         .and_then(Item::as_str)
         .unwrap_or("openai");
     if provider.eq_ignore_ascii_case("openai") {
-        return Ok(false);
+        return false;
     }
-    Ok(document
+    document
         .get("model_providers")
         .and_then(Item::as_table_like)
         .and_then(|providers| providers.get(provider))
         .and_then(Item::as_table_like)
         .and_then(|provider| provider.get("base_url"))
         .and_then(Item::as_str)
-        .is_some_and(|url| url.to_ascii_lowercase().contains("ai.711ev.com")))
+        .is_some_and(|url| url.to_ascii_lowercase().contains("ai.711ev.com"))
 }
 
 pub fn remove_image_configuration(config: &[u8]) -> Result<Vec<u8>, String> {

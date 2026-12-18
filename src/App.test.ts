@@ -53,16 +53,17 @@ describe("portrait ChatGPT relay workspace", () => {
     const wrapper = await mountApp();
     const cards = wrapper.findAll(".provider-card");
     expect(cards.length).toBeGreaterThan(1);
-    const official = cards.find((card) => card.find(".provider-card-name").text().includes("官方账号"));
+    const official = cards[0];
+    expect(official.get(".provider-card-name").text()).toBe("官方账号");
+    expect(cards.filter((card) => card.get(".provider-card-name").text() === "官方账号")).toHaveLength(1);
     const relay = cards.find((card) => card.text().includes("custom"));
-    expect(official).toBeDefined();
-    expect(official!.text()).not.toContain("openai");
-    expect(official!.text()).toContain("官方");
-    expect(official!.text()).toContain("认证状态");
-    expect(official!.text()).not.toContain("供应商类型");
-    expect(official!.text()).not.toContain("API 地址");
-    expect(official!.text()).not.toContain("API 密钥");
-    expect(official!.findAll(".card-action-button").map((button) => button.text()))
+    expect(official.text()).not.toContain("openai");
+    expect(official.text()).toContain("官方");
+    expect(official.text()).toContain("认证状态");
+    expect(official.text()).not.toContain("供应商类型");
+    expect(official.text()).not.toContain("API 地址");
+    expect(official.text()).not.toContain("API 密钥");
+    expect(official.findAll(".card-action-button").map((button) => button.text()))
       .toEqual(["会话清理", "刷新"]);
     expect(relay).toBeDefined();
     expect(relay!.text()).not.toContain("供应商类型");
@@ -170,31 +171,24 @@ describe("portrait ChatGPT relay workspace", () => {
     wrapper.unmount();
   });
 
-  it("groups recovery sessions and omits the provider that opened recovery", async () => {
+  it("opens the guide only on the active card without reading sessions or restarting the client", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const sessions = vi.spyOn(backend, "providerWorkspace");
+    const restart = vi.spyOn(backend, "restartCodexClient");
     const wrapper = await mountApp();
-    const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
-    await relay.findAll(".card-action-button")[1].trigger("click");
+    sessions.mockClear();
+    const url = "https://docs.711ev.com/chatgpt-faq/faq/restore-chats.html";
+    const guide = wrapper.get(".provider-card--current a");
+    expect(wrapper.findAll(".provider-card a")).toHaveLength(1);
+    expect(guide.attributes("href")).toBe(url);
+    expect(guide.attributes("rel")).toBe("noopener noreferrer");
+    await guide.trigger("click");
     await flushPromises();
-    const modal = wrapper.get(".recovery-modal");
-    expect(modal.find(".eyebrow").exists()).toBe(false);
-    expect(modal.text()).toContain("选择要恢复的会话");
-    expect(modal.findAll(".recovery-group").length).toBeGreaterThan(0);
-    expect(modal.findAll(".recovery-group").some((group) => group.text().startsWith("custom"))).toBe(false);
-    expect(modal.findAll(".recovery-row .action-badge").every((badge) => badge.text() === "主会话"))
-      .toBe(true);
-    expect(modal.text()).not.toContain("子会话");
-    expect(modal.text()).not.toContain("已归档");
-    const firstGroup = modal.find(".recovery-group");
-    const groupToggle = firstGroup.get(".recovery-group-toggle");
-    expect(groupToggle.attributes("aria-expanded")).toBe("true");
-    await groupToggle.trigger("click");
-    expect(groupToggle.attributes("aria-expanded")).toBe("false");
-    expect(firstGroup.findAll(".recovery-row")).toHaveLength(0);
-    expect(modal.find(".recovery-search").exists()).toBe(false);
-    expect(modal.text()).not.toContain("更新时间");
-    expect(modal.text()).not.toContain("来源");
-    expect(modal.findAll(".recovery-actions button").map((button) => button.text()))
-      .toEqual(["取消", "恢复选中"]);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
+    expect(sessions).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+    expect(wrapper.find(".modal-dialog").exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -209,14 +203,14 @@ describe("portrait ChatGPT relay workspace", () => {
     });
     const wrapper = await mountApp();
     const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
-    await relay.findAll(".card-action-button")[2].trigger("click");
+    await relay.get('[aria-label="清理当前配置目录下的会话"]').trigger("click");
     await flushPromises();
-    expect(wrapper.find(".recovery-modal").exists()).toBe(true);
-    expect(wrapper.get(".recovery-modal").text()).toContain("会话清理");
-    expect(wrapper.get(".recovery-modal").findAll(".recovery-actions button").map((button) => button.text()))
+    expect(wrapper.find(".cleanup-modal").exists()).toBe(true);
+    expect(wrapper.get(".cleanup-modal").text()).toContain("会话清理");
+    expect(wrapper.get(".cleanup-modal").findAll(".cleanup-actions button").map((button) => button.text()))
       .toEqual(["取消", "删除选中"]);
-    await wrapper.get(".recovery-modal .recovery-row input").setValue(true);
-    await wrapper.get(".recovery-modal .primary-button").trigger("click");
+    await wrapper.get(".cleanup-modal .cleanup-row input").setValue(true);
+    await wrapper.get(".cleanup-modal .primary-button").trigger("click");
     await flushPromises();
     expect(childPreview).toHaveBeenCalledWith("demo-account", "custom");
     expect(wrapper.get(".force-close-modal").text()).toContain("需要关闭 ChatGPT");
@@ -224,7 +218,7 @@ describe("portrait ChatGPT relay workspace", () => {
       .toEqual(["", "取消", "立即关闭"]);
     await wrapper.get(".force-close-modal .secondary-button").trigger("click");
     expect(execute).not.toHaveBeenCalled();
-    await wrapper.get(".recovery-modal .primary-button").trigger("click");
+    await wrapper.get(".cleanup-modal .primary-button").trigger("click");
     await flushPromises();
     await wrapper.get(".force-close-modal .primary-button").trigger("click");
     await flushPromises();
@@ -232,25 +226,26 @@ describe("portrait ChatGPT relay workspace", () => {
     wrapper.unmount();
   });
 
-  it("restores selected sessions into the provider that opened recovery", async () => {
-    const preview = vi.spyOn(backend, "replicationPreview").mockResolvedValue({
-      profileId: "demo-account", targetProviderId: "custom", items: [], createCount: 1, skipCount: 0, invalidCount: 0, estimatedBytes: 10,
-    });
-    const execute = vi.spyOn(backend, "replicationExecute").mockResolvedValue({
-      jobId: "job", targetProviderId: "custom", created: [{ sourceThreadId: "source", replicaThreadId: "copy", title: "source", status: "created", message: "ok" }], skipped: [], failed: [], clientRestarted: false, warning: null,
-    });
+  it("keeps a single reveal button, preserves the key, and masks it on reopening either dialog", async () => {
     const wrapper = await mountApp();
-    const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
-    await relay.findAll(".card-action-button")[1].trigger("click");
-    await flushPromises();
-    const selectable = wrapper.get(".recovery-modal").findAll(".recovery-row input:not(:disabled)")[0];
-    await selectable.setValue(true);
-    await wrapper.get(".recovery-modal .primary-button").trigger("click");
-    expect(wrapper.get(".force-close-modal").text()).toContain("恢复会话");
-    await wrapper.get(".force-close-modal .primary-button").trigger("click");
-    await flushPromises();
-    expect(preview).toHaveBeenCalledWith("demo-account", ["019b3e6d-demo-1"]);
-    expect(execute).toHaveBeenCalledWith("demo-account", ["019b3e6d-demo-1"], expect.any(String), true);
+    for (const opener of ['[data-testid="add-provider"]', '.provider-card--current [aria-label="修改供应商配置"]']) {
+      await wrapper.get(opener).trigger("click");
+      await flushPromises();
+      const field = wrapper.get(".provider-config-modal .secret-field");
+      const input = field.get("input");
+      const key = "test-key-".repeat(10);
+      expect(input.element.type).toBe("password");
+      expect(field.findAll("button")).toHaveLength(1);
+      await input.setValue(key);
+      await field.get('[aria-label="显示 API 密钥"]').trigger("click");
+      expect(input.element.type).toBe("text");
+      expect(input.element.value).toBe(key);
+      await field.get('[aria-label="隐藏 API 密钥"]').trigger("click");
+      expect(input.element.type).toBe("password");
+      expect(input.element.value).toBe(key);
+      await field.get("button").trigger("click");
+      await wrapper.get(".provider-config-modal .secondary-button").trigger("click");
+    }
     wrapper.unmount();
   });
 

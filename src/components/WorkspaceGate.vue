@@ -30,7 +30,7 @@ defineEmits<{ retry: []; download: [] }>();
       <CircleAlert class="workspace-gate-icon" :size="38" :stroke-width="1.5" aria-hidden="true" />
       <div class="workspace-gate-copy" role="status" aria-live="polite">
         <h2>{{ state === 'failed' ? '配置检测失败' : '未检测到 ChatGPT 客户端配置' }}</h2>
-        <p v-if="state === 'missing'">请先安装并启动 ChatGPT 客户端，<br />再点击「重新检测」。</p>
+        <p v-if="state === 'missing'">请先安装 ChatGPT 客户端，<br />再点击「重新检测」。</p>
         <p v-else class="workspace-gate-error">{{ error }}</p>
       </div>
       <div class="workspace-gate-actions">
