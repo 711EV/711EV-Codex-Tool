@@ -1,25 +1,15 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppState,
-  ArchiveCleanupPreview,
-  ArchiveCleanupResult,
   DiscoveryReport,
-  InvalidChildCleanupPreview,
-  InvalidChildCleanupResult,
   Profile,
   ProviderConfigInput,
   ProviderConfigTemplate,
   ProviderConfigView,
   ProviderSwitchResult,
   ProviderBucket,
-  ProviderSessionRecord,
+  SessionStats,
   ProviderWorkspaceSnapshot,
-  ReplicaMapping,
-  ReplicationProgress,
-  ReplicationResult,
-  SessionRecord,
-  UpdateSyncPreview,
 } from "../types";
 
 const now = new Date().toISOString();
@@ -72,149 +62,40 @@ const demoProfiles: Profile[] = [
   },
 ];
 
-const demoSessions: SessionRecord[] = [
-  {
-    threadId: "019b3e6d-demo-1",
-    title: "实现登录态切换与会话恢复",
-    cwd: "F:\\Projects\\desktop-app",
-    providerId: "openai",
-    updatedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
-    archived: false,
-    sizeBytes: 294_302,
-    sha256: "demo-a",
-    locations: [
-      { profileId: "demo-account", profileName: "当前登录账号", providerId: "openai" },
-    ],
-  },
-  {
-    threadId: "019b3e6d-demo-2",
-    title: "检查同步冲突策略",
-    cwd: "/Users/demo/work/codex-sync",
-    providerId: "relay",
-    updatedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
-    archived: false,
-    sizeBytes: 118_920,
-    sha256: "demo-b",
-    locations: [
-      { profileId: "demo-relay", profileName: "开发 API", providerId: "relay" },
-    ],
-  },
-];
-
 const demoProviderBuckets: ProviderBucket[] = [
   {
     profileId: "demo-account",
     providerId: "openai",
     isCurrent: false,
-    activeRootThreadCount: 0,
-    archivedThreadCount: 0,
-    internalThreadCount: 0,
-    replicatedCount: 0,
     configured: true,
   },
   {
     profileId: "demo-account",
     providerId: "custom",
     isCurrent: true,
-    activeRootThreadCount: 3,
-    archivedThreadCount: 0,
-    internalThreadCount: 1,
-    replicatedCount: 0,
     configured: true,
   },
   {
     profileId: "demo-account",
     providerId: "OpenAI-API",
     isCurrent: false,
-    activeRootThreadCount: 9,
-    archivedThreadCount: 1,
-    internalThreadCount: 1,
-    replicatedCount: 2,
     configured: true,
   },
   {
     profileId: "demo-account",
     providerId: "SHUAI-API",
     isCurrent: false,
-    activeRootThreadCount: 6,
-    archivedThreadCount: 0,
-    internalThreadCount: 1,
-    replicatedCount: 0,
     configured: false,
   },
 ];
 
-const demoProviderSessions: ProviderSessionRecord[] = [
-  {
-    threadId: "019b3e6d-demo-1",
-    providerId: "OpenAI-API",
-    sourceKind: "vscode",
-    archived: false,
-    title: "实现登录态切换与会话恢复",
-    cwd: "F:\\Projects\\desktop-app",
-    updatedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
-    sizeBytes: 294_302,
-    sha256: "demo-a",
-    agentNickname: null,
-    parentThreadId: null,
-    eligibility: "eligible",
-    eligibilityReason: "可复制到当前 Provider",
-    replicaThreadId: null,
-    isReplica: false,
-  },
-  {
-    threadId: "019b3e6d-demo-2",
-    providerId: "OpenAI-API",
-    sourceKind: "cli",
-    archived: false,
-    title: "检查会话索引修复",
-    cwd: "F:\\Projects\\codex-sync",
-    updatedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
-    sizeBytes: 118_920,
-    sha256: "demo-b",
-    agentNickname: null,
-    parentThreadId: null,
-    eligibility: "already_replicated",
-    eligibilityReason: "已存在经过验证的独立副本",
-    replicaThreadId: "019b3e6d-copy-2",
-    isReplica: false,
-  },
-  {
-    threadId: "019b3e6d-demo-child",
-    providerId: "OpenAI-API",
-    sourceKind: "internal",
-    archived: false,
-    title: "检查登录态切换结果",
-    cwd: "F:\\Projects\\desktop-app",
-    updatedAt: new Date(Date.now() - 8 * 60_000).toISOString(),
-    sizeBytes: 34_816,
-    sha256: "demo-child",
-    agentNickname: "Boyle",
-    parentThreadId: "019b3e6d-demo-1",
-    eligibility: "internal_thread",
-    eligibilityReason: "仅支持 cli/vscode 主会话",
-    replicaThreadId: null,
-    isReplica: false,
-  },
-];
-
 export const backend = {
-  async onReplicationProgress(
-    handler: (progress: ReplicationProgress) => void,
-  ): Promise<UnlistenFn> {
-    if (!isTauri()) return () => {};
-    return listen<ReplicationProgress>("replication-progress", (event) => {
-      handler(event.payload);
-    });
-  },
-
   async getAppState(): Promise<AppState> {
     if (!isTauri()) {
       return {
         dataDir: "CodexLocalSync.data",
         platform: "browser-preview",
         profiles: demoProfiles,
-        appServerPath: null,
       };
     }
     return invoke<AppState>("get_app_state");
@@ -229,6 +110,7 @@ export const backend = {
         refreshedCount: demoProfiles.length,
         removedCount: 0,
         unavailableCount: 0,
+        issues: [],
         profiles: demoProfiles,
       };
     }
@@ -269,6 +151,7 @@ export const backend = {
         managedByTool: !isOfficial,
         configured,
         canSwitch: configured,
+        switchBlockedReason: null,
         hasPendingChanges: false,
         configFingerprint: "preview",
       };
@@ -302,207 +185,39 @@ export const backend = {
     return invoke<ProviderSwitchResult>("provider_switch", { profileId, providerId });
   },
 
-  async scanSessions(profileId?: string): Promise<SessionRecord[]> {
-    if (!isTauri()) {
-      return profileId
-        ? demoSessions.filter((session) =>
-            session.locations.some((location) => location.profileId === profileId),
-          )
-        : demoSessions;
-    }
-    return invoke<SessionRecord[]>("scan_sessions", { profileId: profileId ?? null });
-  },
-
-  async providerWorkspace(
-    profileId: string,
-    providerId: string | null,
-  ): Promise<ProviderWorkspaceSnapshot> {
-    if (!isTauri()) {
-      const providerBuckets = demoProviderBuckets.map((bucket) => ({ ...bucket, profileId }));
-      const selectedProviderId = providerBuckets.some((bucket) => bucket.providerId === providerId)
-        ? providerId
-        : providerBuckets.find((bucket) => !bucket.isCurrent && bucket.activeRootThreadCount > 0)
-          ?.providerId ?? providerBuckets[0]?.providerId ?? null;
-      const providerSessions = selectedProviderId === "OpenAI-API"
-        ? demoProviderSessions
-        : demoProviderSessions
-        .filter(() => selectedProviderId === "custom")
-        .map((session, index) => ({
-          ...session,
-          threadId: `current-${index}`,
-          providerId: "custom",
-          eligibility: "current_provider" as const,
-          eligibilityReason: "会话已经属于当前 Provider",
-        }));
-      return { providerBuckets, selectedProviderId, providerSessions };
-    }
-    return invoke<ProviderWorkspaceSnapshot>("provider_workspace", {
-      profileId,
-      providerId,
-    });
-  },
-
-  async archiveCleanupPreview(
-    profileId: string,
-    providerId: string,
-  ): Promise<ArchiveCleanupPreview> {
-    if (!isTauri()) {
-      const items = demoProviderSessions
-        .filter((session) => session.providerId === providerId && session.archived)
-        .map((session) => ({
-          threadId: session.threadId,
-          title: session.title,
-          providerId: session.providerId,
-          sourceKind: session.sourceKind,
-          updatedAt: session.updatedAt,
-          sizeBytes: session.sizeBytes,
-        }));
-      return {
-        profileId,
-        providerId,
-        totalCount: items.length,
-        totalBytes: items.reduce((sum, item) => sum + item.sizeBytes, 0),
-        items,
-      };
-    }
-    return invoke<ArchiveCleanupPreview>("archive_cleanup_preview", {
-      profileId,
-      providerId,
-    });
-  },
-
-  async archiveCleanupExecute(
-    profileId: string,
-    providerId: string,
-    threadIds: string[],
-    forceCloseClient = false,
-  ): Promise<ArchiveCleanupResult> {
-    if (!isTauri()) {
-      return {
-        providerId,
-        deleted: threadIds.map((threadId) => ({
-          threadId,
-          title: threadId,
-          message: "已永久删除归档会话",
-        })),
-        failed: [],
-        clientRestarted: false,
-        warning: null,
-      };
-    }
-    return invoke<ArchiveCleanupResult>("archive_cleanup_execute", {
-      profileId,
-      providerId,
-      threadIds,
-      forceCloseClient,
-    });
-  },
-
-  async invalidChildCleanupPreview(
-    profileId: string,
-    providerId: string,
-  ): Promise<InvalidChildCleanupPreview> {
-    if (!isTauri()) {
-      const items = demoProviderSessions
-        .filter((session) =>
-          session.providerId === providerId &&
-          session.sourceKind === "internal" &&
-          !session.archived
-        )
-        .map((session) => ({
-          threadId: session.threadId,
-          title: session.title,
-          providerId: session.providerId,
-          sourceKind: session.sourceKind,
-          updatedAt: session.updatedAt,
-          sizeBytes: session.sizeBytes,
-        }));
-      return {
-        profileId,
-        providerId,
-        totalCount: items.length,
-        totalBytes: items.reduce((sum, item) => sum + item.sizeBytes, 0),
-        items,
-      };
-    }
-    return invoke<InvalidChildCleanupPreview>("invalid_child_cleanup_preview", {
-      profileId,
-      providerId,
-    });
-  },
-
-  async invalidChildCleanupExecute(
-    profileId: string,
-    providerId: string,
-    threadIds: string[],
-    forceCloseClient = false,
-  ): Promise<InvalidChildCleanupResult> {
-    if (!isTauri()) {
-      return {
-        providerId,
-        deleted: threadIds.map((threadId) => ({
-          threadId,
-          title: threadId,
-          message: "已永久删除子会话",
-        })),
-        failed: [],
-        clientRestarted: false,
-        warning: null,
-      };
-    }
-    return invoke<InvalidChildCleanupResult>("invalid_child_cleanup_execute", {
-      profileId,
-      providerId,
-      threadIds,
-      forceCloseClient,
-    });
-  },
-
-  async restartCodexClient(profileId: string, _forceCloseClient = false): Promise<boolean> {
+  async restartCodexClient(profileId: string): Promise<boolean> {
     if (!isTauri()) return true;
-    return invoke<boolean>("restart_codex_client", {
-      profileId,
-    });
+    return invoke<boolean>("restart_codex_client", { profileId });
   },
 
-  async replicationSyncUpdates(
-    profileId: string,
-    forceCloseClient = false,
-  ): Promise<ReplicationResult> {
+  async providerWorkspace(profileId: string): Promise<ProviderWorkspaceSnapshot> {
+    if (!isTauri()) {
+      if (profileId === "demo-relay") {
+        return { providerBuckets: [
+          { profileId, providerId: "openai", configured: true, isCurrent: false },
+          { profileId, providerId: "relay", configured: true, isCurrent: true },
+        ] };
+      }
+      return { providerBuckets: demoProviderBuckets.map((bucket) => ({ ...bucket, profileId })) };
+    }
+    return invoke<ProviderWorkspaceSnapshot>("provider_workspace", { profileId });
+  },
+
+  async providerSessionStats(profileId: string): Promise<SessionStats> {
     if (!isTauri()) {
       return {
-        jobId: "demo-update-sync-job",
-        targetProviderId: "custom",
-        created: [],
-        skipped: [],
-        failed: [],
-        clientRestarted: false,
+        providers: profileId === "demo-relay" ? {
+          openai: { activeRootThreadCount: 1, archivedThreadCount: 0, internalThreadCount: 0, totalBytes: 1024 },
+          relay: { activeRootThreadCount: 2, archivedThreadCount: 0, internalThreadCount: 0, totalBytes: 2048 },
+        } : {
+          openai: { activeRootThreadCount: 0, archivedThreadCount: 0, internalThreadCount: 0, totalBytes: 0 },
+          custom: { activeRootThreadCount: 3, archivedThreadCount: 0, internalThreadCount: 1, totalBytes: 682424 },
+          "OpenAI-API": { activeRootThreadCount: 9, archivedThreadCount: 1, internalThreadCount: 1, totalBytes: 1984523 },
+          "SHUAI-API": { activeRootThreadCount: 6, archivedThreadCount: 0, internalThreadCount: 1, totalBytes: 68004 },
+        },
         warning: null,
       };
     }
-    return invoke<ReplicationResult>("replication_sync_updates", {
-      profileId,
-      forceCloseClient,
-    });
+    return invoke<SessionStats>("provider_session_stats", { profileId });
   },
-
-  async replicationSyncPreview(profileId: string): Promise<UpdateSyncPreview> {
-    if (!isTauri()) {
-      return {
-        profileId,
-        targetProviderId: "custom",
-        items: [],
-        updateCount: 0,
-        conflictCount: 0,
-        invalidCount: 0,
-      };
-    }
-    return invoke<UpdateSyncPreview>("replication_sync_preview", { profileId });
-  },
-
-  async replicationHistory(profileId: string): Promise<ReplicaMapping[]> {
-    if (!isTauri()) return [];
-    return invoke<ReplicaMapping[]>("replication_history", { profileId });
-  },
-
 };

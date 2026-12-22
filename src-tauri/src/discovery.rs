@@ -30,13 +30,6 @@ pub struct DiscoveryScan {
     pub instances: Vec<DiscoveredInstance>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexHomeStatus {
-    Valid,
-    Invalid,
-    Unavailable,
-}
-
 #[derive(Debug, Clone)]
 struct Candidate {
     path: PathBuf,
@@ -272,7 +265,7 @@ fn standard_config_bases() -> Vec<PathBuf> {
 }
 
 fn collect_instance_store(path: &Path, candidates: &mut Vec<Candidate>) {
-    let Ok(metadata) = fs::metadata(path) else {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
     };
     if !is_regular_file(path) || metadata.len() > MAX_METADATA_BYTES {
@@ -304,7 +297,7 @@ fn collect_directories(root: &Path, source: &str, candidates: &mut Vec<Candidate
     };
     for entry in entries.flatten().take(MAX_DIRECTORY_ENTRIES) {
         let path = entry.path();
-        if path.is_dir() {
+        if is_safe_directory(&path) {
             push_candidate(candidates, path, source, None, None);
         }
     }
@@ -356,7 +349,19 @@ fn discover_candidates(candidates: Vec<Candidate>) -> DiscoveryScan {
 }
 
 fn inspect_candidate(candidate: Candidate) -> Option<DiscoveredInstance> {
-    if check_home_path(&candidate.path).is_err() || !is_codex_home(&candidate.path) {
+    let explicit = matches!(
+        candidate.source.as_str(),
+        "运行中的 ChatGPT"
+            | "运行中的客户端"
+            | "CODEX_HOME 环境变量"
+            | "已登记实例"
+            | "Codex 默认目录"
+            | "Cockpit Tools 实例清单"
+    );
+    if check_home_path(&candidate.path).is_err()
+        || (!explicit && has_claude_parent(&candidate.path))
+        || !is_codex_home(&candidate.path)
+    {
         return None;
     }
     Some(describe_candidate(candidate))
@@ -446,7 +451,6 @@ fn describe_candidate(candidate: Candidate) -> DiscoveredInstance {
 
 // 允许目录尚未创建。检查现有父目录可防止首次写入穿过链接或重解析点。
 pub(crate) fn check_home_path(home: &Path) -> Result<(), String> {
-    use std::path::Component;
     if !home.is_absolute()
         || home.parent().is_none()
         || home.to_str().is_none()
@@ -454,45 +458,64 @@ pub(crate) fn check_home_path(home: &Path) -> Result<(), String> {
             .to_string_lossy()
             .split(['/', '\\'])
             .any(|part| part == "..")
-        || home.components().any(|component| match component {
-            Component::ParentDir => true,
-            Component::Normal(name) => {
-                name.eq_ignore_ascii_case("claude") || name.eq_ignore_ascii_case(".claude")
-            }
-            _ => false,
-        })
+        || home.file_name().is_some_and(is_claude_name)
     {
         return Err("Codex 存储路径无效，请检查 CODEX_HOME".into());
     }
     #[cfg(windows)]
-    if !matches!(home.components().next(), Some(Component::Prefix(prefix))
+    if !matches!(home.components().next(), Some(std::path::Component::Prefix(prefix))
         if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {
         return Err("Codex 存储目录必须是本地磁盘路径".into());
     }
-    for path in home.ancestors() {
-        if let Some(meta) = path_metadata(path)? {
-            if !meta.is_dir() || is_link_or_reparse(&meta) {
-                return Err("Codex 存储路径包含无效目录、符号链接或重解析点".into());
-            }
-        }
+    for path in home.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        check_directory(path)?;
     }
-    for name in [
-        "config.toml",
-        "auth.json",
-        "AGENTS.md",
-        "session_index.jsonl",
-        ".codex-global-state.json",
-        "sessions",
-        "archived_sessions",
-        "sqlite",
-    ] {
-        if let Some(meta) = path_metadata(&home.join(name))? {
-            if is_link_or_reparse(&meta)
-                || (matches!(name, "config.toml" | "auth.json" | "AGENTS.md") && !meta.is_file())
-            {
-                return Err(format!("Codex 存储目录下的 {name} 路径不安全"));
-            }
+    if has_claude_parent(home)
+        && !is_codex_config(&home.join("config.toml"))
+        && !has_strong_data(home)
+    {
+        return Err("Claude 子目录缺少有效的 Codex 配置特征".into());
+    }
+    Ok(())
+}
+
+fn is_claude_name(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case("claude") || name.eq_ignore_ascii_case(".claude")
+}
+
+fn has_claude_parent(home: &Path) -> bool {
+    home.ancestors()
+        .skip(1)
+        .filter_map(Path::file_name)
+        .any(is_claude_name)
+}
+
+pub(crate) fn check_profile_root(profile: &Profile) -> Result<(), String> {
+    let home = profile.home_path();
+    check_home_path(&home)?;
+    match profile.discovery_state.as_str() {
+        "active" if home.is_dir() => Ok(()),
+        "pending" => Ok(()),
+        _ => Err("当前配置目录不可用，请重新检测".into()),
+    }
+}
+
+pub(crate) fn check_directory(path: &Path) -> Result<(), String> {
+    if path_metadata(path)?.is_some_and(|meta| !meta.is_dir() || is_link_or_reparse(&meta)) {
+        return Err("目录类型无效或包含符号链接、重解析点".into());
+    }
+    Ok(())
+}
+
+/// Validate just the file this operation will use. Absence is allowed on first use.
+pub(crate) fn check_file(path: &Path) -> Result<(), String> {
+    if let Some(meta) = path_metadata(path)? {
+        if !meta.is_file() || is_link_or_reparse(&meta) {
+            return Err(format!(
+                "{} 路径不安全，无法操作该文件",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
         }
     }
     Ok(())
@@ -507,71 +530,29 @@ fn path_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
 }
 
 fn is_codex_home(home: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(home) else {
-        return false;
-    };
-    if !metadata.is_dir() || is_link_or_reparse(&metadata) {
-        return false;
-    }
-    let Ok(canonical) = fs::canonicalize(home) else {
-        return false;
-    };
-    let normalized = canonical
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    if normalized
-        .split('\\')
-        .any(|part| part == ".claude" || part == "claude")
-    {
-        return false;
-    }
-    for name in [
-        "config.toml",
-        "auth.json",
-        "session_index.jsonl",
-        ".codex-global-state.json",
-        "sessions",
-        "archived_sessions",
-        "sqlite",
-    ] {
-        if let Ok(metadata) = fs::symlink_metadata(canonical.join(name)) {
-            if is_link_or_reparse(&metadata) {
-                return false;
-            }
-        }
-    }
-    if !canonical.is_dir() {
-        return false;
-    }
-    let has_strong_data = ["session_index.jsonl", ".codex-global-state.json"]
-        .iter()
-        .any(|name| is_regular_file(&canonical.join(name)))
-        || contains_state_database(&canonical)
-        || contains_state_database(&canonical.join("sqlite"));
-    if has_strong_data {
-        return true;
-    }
+    // A valid config can identify a home even when all optional sources have
+    // been relocated. A session directory by itself is never evidence.
+    is_safe_directory(home) && (is_codex_config(&home.join("config.toml")) || has_strong_data(home))
+}
 
-    let has_session_data = ["sessions", "archived_sessions"]
+fn has_strong_data(home: &Path) -> bool {
+    ["session_index.jsonl", ".codex-global-state.json"]
         .iter()
-        .any(|name| is_safe_directory(&canonical.join(name)))
-        || is_safe_directory(&canonical.join("sqlite"));
-    has_session_data && is_codex_config(&canonical.join("config.toml"))
+        .any(|name| is_regular_file(&home.join(name)))
+        || contains_state_database(home)
+        || contains_state_database(&home.join("sqlite"))
 }
 
 fn is_regular_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && fs::symlink_metadata(path).is_ok_and(|metadata| !is_link_or_reparse(&metadata))
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link_or_reparse(&m))
 }
 
 fn is_safe_directory(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        && fs::symlink_metadata(path).is_ok_and(|metadata| !is_link_or_reparse(&metadata))
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_link_or_reparse(&m))
 }
 
 #[cfg(windows)]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -580,7 +561,7 @@ fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -603,46 +584,8 @@ pub(crate) fn is_codex_config(path: &Path) -> bool {
         >= 2
 }
 
-pub fn validate_codex_home(home: &Path) -> CodexHomeStatus {
-    match fs::metadata(home) {
-        Ok(metadata) if metadata.is_dir() => {
-            if is_codex_home(home) {
-                CodexHomeStatus::Valid
-            } else if has_probe_permission_error(home) {
-                CodexHomeStatus::Unavailable
-            } else {
-                CodexHomeStatus::Invalid
-            }
-        }
-        Ok(_) => CodexHomeStatus::Invalid,
-        Err(_) => CodexHomeStatus::Unavailable,
-    }
-}
-
-fn has_probe_permission_error(home: &Path) -> bool {
-    if matches!(fs::read_dir(home), Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        return true;
-    }
-    [
-        "config.toml",
-        "session_index.jsonl",
-        ".codex-global-state.json",
-        "sessions",
-        "archived_sessions",
-        "sqlite",
-    ]
-    .iter()
-    .any(|name| {
-        matches!(
-            fs::metadata(home.join(name)),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
-        )
-    })
-}
-
 fn is_possible_codex_directory(path: &Path) -> bool {
-    if !path.is_dir() {
+    if !is_safe_directory(path) {
         return false;
     }
     let name = path
@@ -659,7 +602,7 @@ fn is_possible_codex_directory(path: &Path) -> bool {
         ".codex-global-state.json",
     ]
     .iter()
-    .any(|file| path.join(file).is_file())
+    .any(|file| is_regular_file(&path.join(file)))
         || contains_state_database(&path.join("sqlite"))
 }
 
@@ -676,12 +619,15 @@ fn collect_possible_directories(root: &Path, source: &str, candidates: &mut Vec<
 }
 
 fn contains_state_database(directory: &Path) -> bool {
+    if !is_safe_directory(directory) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
     entries.flatten().take(MAX_DIRECTORY_ENTRIES).any(|entry| {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        is_regular_file(&entry.path()) && name.starts_with("state_") && name.ends_with(".sqlite")
+        name.starts_with("state_") && name.ends_with(".sqlite") && is_regular_file(&entry.path())
     })
 }
 
@@ -799,8 +745,8 @@ fn inspect_config(home: &Path) -> ConfigMetadata {
 }
 
 pub(crate) fn read_toml(path: &Path) -> Option<toml::Value> {
-    let metadata = fs::metadata(path).ok()?;
-    if !is_regular_file(path) || metadata.len() > MAX_CONFIG_BYTES {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if is_link_or_reparse(&metadata) || !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
         return None;
     }
     fs::read_to_string(path)
@@ -896,7 +842,13 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 pub fn normalized_path_key(path: &Path) -> String {
-    let value = canonical_path(path)
+    // An unsafe alias must not claim the ID (or drafts) of a genuine directory.
+    let resolved = if check_home_path(path).is_ok() {
+        canonical_path(path)
+    } else {
+        path.to_owned()
+    };
+    let value = resolved
         .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
@@ -1051,6 +1003,32 @@ mod tests {
     }
 
     #[test]
+    fn valid_config_is_enough_when_every_optional_source_is_unavailable() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        for name in ["sessions", "archived_sessions", "sqlite", "AGENTS.md"] {
+            fs::write(home.join(name), [0xff]).unwrap();
+        }
+        for name in ["session_index.jsonl", ".codex-global-state.json"] {
+            fs::create_dir(home.join(name)).unwrap();
+        }
+        fs::write(home.join("config.toml"), "model_provider = 'relay'").unwrap();
+        assert!(is_codex_home(&home));
+        assert_eq!(
+            discover_candidates(vec![Candidate {
+                path: home,
+                source: "CODEX_HOME 环境变量".into(),
+                name_hint: None,
+                app_path: None,
+            }])
+            .instances
+            .len(),
+            1
+        );
+    }
+
+    #[test]
     fn rejects_sessions_only_directory() {
         let temp = TempDir::new().unwrap();
         fs::create_dir_all(temp.path().join("sessions")).unwrap();
@@ -1136,5 +1114,39 @@ mod tests {
         assert!(resolve(Vec::new(), Some(user.join(".claude"))).is_err());
         assert!(resolve(Vec::new(), Some(PathBuf::from("relative"))).is_err());
         assert_eq!(fs::read_dir(user).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn claude_parents_require_both_a_known_source_and_codex_evidence() {
+        let temp = TempDir::new().unwrap();
+        for name in [".claude", "Claude"] {
+            let root = temp.path().join(name);
+            let home = root.join("codex");
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            let candidate = |source: &str| Candidate {
+                path: home.clone(),
+                source: source.into(),
+                name_hint: None,
+                app_path: None,
+            };
+            assert!(check_home_path(&root).is_err());
+            assert!(inspect_candidate(candidate("CODEX_HOME 环境变量")).is_none());
+            fs::write(home.join("config.toml"), "model_provider = 'Custom'").unwrap();
+            assert!(inspect_candidate(candidate("CODEX_HOME 环境变量")).is_some());
+            assert!(inspect_candidate(candidate("已登记实例")).is_some());
+            assert!(inspect_candidate(candidate("已发现实例的同级目录")).is_none());
+        }
+    }
+
+    #[test]
+    fn a_link_at_or_above_the_home_is_rejected_and_cannot_claim_the_real_id() {
+        let temp = TempDir::new().unwrap();
+        let real = codex_home(temp.path(), "real", "model_provider = 'openai'");
+        let link = temp.path().join("link");
+        crate::link_test_directory(&real, &link);
+        assert!(check_home_path(&link).is_err());
+        assert!(check_home_path(&link.join("child")).is_err());
+        assert_ne!(normalized_path_key(&real), normalized_path_key(&link));
+        assert!(check_home_path(&real).is_ok());
     }
 }

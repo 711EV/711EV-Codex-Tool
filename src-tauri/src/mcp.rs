@@ -7,7 +7,6 @@ use serde_json::json;
 use tauri::Manager;
 use tauri::{AppHandle, State};
 
-use crate::discovery::{validate_codex_home, CodexHomeStatus};
 use crate::error::{AppError, AppResult};
 use crate::models::Profile;
 use crate::provider_config::{acquire_home_lock, write_atomic};
@@ -94,7 +93,9 @@ async fn run(
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(&data_dir)?;
         let profile = store.get_profile(&profile_id)?;
-        crate::discovery::check_home_path(&profile.home_path()).map_err(AppError::InvalidPath)?;
+        crate::discovery::check_profile_root(&profile).map_err(AppError::InvalidPath)?;
+        crate::discovery::check_file(&profile.home_path().join("config.toml"))
+            .map_err(AppError::InvalidPath)?;
         if matches!(operation, Operation::Refresh)
             && (profile.discovery_state == "pending"
                 || crate::discovery::read_toml(&profile.home_path().join("config.toml")).is_none())
@@ -103,6 +104,11 @@ async fn run(
         }
         let home = validated_home(&profile)?;
         let _lock = acquire_home_lock(&data_dir, &profile.id)?;
+        if store.has_pending_switch(&profile.id)? {
+            return Err(AppError::Message(
+                "该配置目录存在未完成的供应商切换，请刷新后重试".into(),
+            ));
+        }
         let root = runtime_directory(&data_dir, &profile.id)?;
         let target = target_resource()?;
         let destination = root.join(target.destination_name);
@@ -132,7 +138,9 @@ async fn run(
         let contents = resource_contents(&app, &target)?;
         let inspection = (|| -> AppResult<(bool, bool, bool)> {
             validate_runtime_paths(&data_dir, &root, &destination)?;
-            reject_link(&home.join("AGENTS.md"))?;
+            for name in ["auth.json", "AGENTS.md"] {
+                crate::discovery::check_file(&home.join(name)).map_err(AppError::InvalidPath)?;
+            }
             let (registered, agents_configured) =
                 mcp_configuration::inspect(&home, &destination).map_err(AppError::Message)?;
             let current = registered
@@ -188,17 +196,13 @@ async fn run(
 
 fn validated_home(profile: &Profile) -> AppResult<PathBuf> {
     let home = profile.home_path();
-    crate::discovery::check_home_path(&home).map_err(AppError::InvalidPath)?;
-    if profile.discovery_state != "active"
-        || !home.is_absolute()
-        || (validate_codex_home(&home) != CodexHomeStatus::Valid
-            && !crate::discovery::is_codex_config(&home.join("config.toml")))
-    {
+    crate::discovery::check_profile_root(profile).map_err(AppError::InvalidPath)?;
+    if profile.discovery_state != "active" {
         return Err(AppError::Message(
             "当前配置目录不可用，请刷新配置目录后重试".into(),
         ));
     }
-    reject_link(&home.join("config.toml"))?;
+    crate::discovery::check_file(&home.join("config.toml")).map_err(AppError::InvalidPath)?;
     Ok(home)
 }
 
@@ -214,37 +218,10 @@ fn runtime_directory(data_dir: &Path, profile_id: &str) -> AppResult<PathBuf> {
 }
 
 fn validate_runtime_paths(data_dir: &Path, root: &Path, destination: &Path) -> AppResult<()> {
-    for path in [
-        data_dir.join("mcp"),
-        root.to_owned(),
-        destination.to_owned(),
-        root.join("settings.json"),
-    ] {
-        reject_link(&path)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn reject_link(path: &Path) -> AppResult<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    if metadata.file_type().is_symlink() || reparse {
-        return Err(AppError::Message(format!(
-            "图片工具不支持链接或重解析点：{}",
-            path.display()
-        )));
-    }
-    Ok(())
+    crate::discovery::check_directory(&data_dir.join("mcp")).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_directory(root).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_file(destination).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_file(&root.join("settings.json")).map_err(AppError::InvalidPath)
 }
 
 struct ResourceTarget {
@@ -451,5 +428,79 @@ mod tests {
                 machine
             );
         }
+    }
+
+    #[test]
+    fn linked_sessions_allow_discovery_drafts_switching_and_local_image_setup() {
+        use crate::{discovery, profiles, provider_config, sessions, ProviderConfigInput};
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let home = data.join("home");
+        let target = data.join("outside");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("rollout-external.jsonl"), b"untouched").unwrap();
+        crate::link_test_directory(&target, &home.join("sessions"));
+        fs::write(home.join("config.toml"), "model_provider = 'OpenAI'\n").unwrap();
+        fs::create_dir(home.join("session_index.jsonl")).unwrap();
+        fs::create_dir(home.join(".codex-global-state.json")).unwrap();
+        fs::write(home.join("sqlite"), b"invalid").unwrap();
+        let store = Store::open(data).unwrap();
+        let profile =
+            profiles::from_discovery(discovery::describe_home(home.clone(), "已登记实例"));
+        store.insert_profile(&profile).unwrap();
+        let report = crate::register_discovery(
+            &store,
+            vec![profile],
+            discovery::DiscoveryScan {
+                candidates_scanned: 1,
+                instances: vec![],
+            },
+            || panic!("registered directory must remain available"),
+        )
+        .unwrap();
+        assert!(report.issues.is_empty());
+        let profile = &report.profiles[0];
+        let saved = provider_config::save(
+            data,
+            &store,
+            ProviderConfigInput {
+                profile_id: profile.id.clone(),
+                provider_id: "711EV".into(),
+                api_key: Some("test-only-key".into()),
+                base_url: None,
+                template: Some("711ev".into()),
+            },
+        )
+        .unwrap();
+        assert!(saved.can_switch);
+        provider_config::switch(data, &store, &profile.id, "711EV").unwrap();
+        let home = validated_home(profile).unwrap();
+        let root = runtime_directory(data, &profile.id).unwrap();
+        let resource = resource_target("windows", "amd64").unwrap();
+        let destination = root.join(resource.destination_name);
+        validate_runtime_paths(data, &root, &destination).unwrap();
+        assert!(mcp_configuration::provider_is_eligible(
+            &fs::read(home.join("config.toml")).unwrap()
+        )
+        .unwrap());
+        install_contents(&root, &home, &resource, b"mock").unwrap();
+        mcp_configuration::configure(&home, &destination).unwrap();
+        assert_eq!(
+            mcp_configuration::inspect(&home, &destination).unwrap(),
+            (true, true)
+        );
+        let workspace = profiles::workspace(&store, profile).unwrap();
+        assert_eq!(workspace.provider_buckets.len(), 2);
+        let stats = sessions::statistics(profile, workspace, &mut Default::default());
+        assert_eq!(
+            serde_json::to_value(stats).unwrap()["providers"]["711EV"]["totalBytes"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            fs::read(target.join("rollout-external.jsonl")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(fs::read_dir(target).unwrap().count(), 1);
     }
 }

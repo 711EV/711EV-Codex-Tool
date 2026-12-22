@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum AppError {
     #[error("{0}")]
     Message(String),
+    #[error("无法更新生图规则文件：{0}")]
+    RulesWrite(std::io::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -12,8 +14,6 @@ pub enum AppError {
     Database(#[from] rusqlite::Error),
     #[error("invalid path: {0}")]
     InvalidPath(String),
-    #[error("invalid session: {0}")]
-    InvalidSession(String),
 }
 
 impl From<AppError> for String {

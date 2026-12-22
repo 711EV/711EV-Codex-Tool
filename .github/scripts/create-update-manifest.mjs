@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
+import { updateNotes } from "./release-notes.mjs";
 
 const [assetsArgument, repository] = process.argv.slice(2);
 if (!assetsArgument || !repository) {
@@ -25,7 +26,7 @@ const macPlatform = {
 
 const manifest = {
   version,
-  notes: `ChatGPT中转工具 ${version}`,
+  notes: updateNotes(version) ?? `ChatGPT中转工具 ${version}`,
   pub_date: new Date().toISOString(),
   platforms: {
     "windows-x86_64": {

@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::mcp_configuration;
 use crate::models::{
-    DiscoveredProvider, Profile, ProviderConfigInput, ProviderConfigTemplate, ProviderConfigView,
-    ProviderSwitchResult,
+    DiscoveredProvider, Profile, ProfileIssue, ProviderConfigInput, ProviderConfigTemplate,
+    ProviderConfigView, ProviderSwitchResult,
 };
 use crate::store::{
     AgentsFileChange, OfficialSnapshotRow, ProviderConfigRow, ProviderSwitchTransactionRow, Store,
@@ -76,23 +76,66 @@ fn set_main_fields(document: &mut DocumentMut, provider_id: &str) {
 }
 
 fn check_profile_path(profile: &Profile) -> AppResult<()> {
-    let home = profile.home_path();
-    crate::discovery::check_home_path(&home).map_err(AppError::InvalidPath)?;
-    match profile.discovery_state.as_str() {
-        "active" if home.is_dir() => Ok(()),
-        "pending" => Ok(()),
-        _ => Err(AppError::Message("当前配置目录不可用，请重新检测".into())),
+    crate::discovery::check_profile_root(profile).map_err(AppError::InvalidPath)
+}
+
+fn check_switch_files(home: &Path) -> AppResult<()> {
+    crate::discovery::check_home_path(home).map_err(AppError::InvalidPath)?;
+    for name in ["config.toml", "auth.json"] {
+        crate::discovery::check_file(&home.join(name)).map_err(AppError::InvalidPath)?;
     }
+    Ok(())
+}
+
+fn validate_unique_id(
+    store: &Store,
+    profile_id: &str,
+    provider_id: &str,
+    parsed: &toml::Value,
+) -> AppResult<()> {
+    if provider_id.eq_ignore_ascii_case(OFFICIAL_ID) {
+        return Ok(());
+    }
+    let conflict = |id: &str| id.eq_ignore_ascii_case(provider_id) && id != provider_id;
+    let file_id = parsed
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .and_then(|providers| providers.keys().find(|id| conflict(id)).cloned())
+        .or_else(|| top_level_provider(parsed).filter(|id| conflict(id)));
+    let db_id = store
+        .list_provider_ids(profile_id)?
+        .into_iter()
+        .find(|id| conflict(id));
+    if let Some(existing) = file_id.or(db_id) {
+        return Err(AppError::Message(format!(
+            "供应商 ID 与已有配置 {existing} 仅大小写不同，请使用其他 ID"
+        )));
+    }
+    Ok(())
+}
+
+const RULES_WARNING: &str = "供应商已切换，部分生图规则未能清理";
+
+fn image_rule_update(path: &Path) -> AppResult<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+    crate::discovery::check_file(path).map_err(AppError::InvalidPath)?;
+    let Some(before) = read_file(path)? else {
+        return Ok(None);
+    };
+    let after = mcp_configuration::remove_image_agents_rules(&before).map_err(AppError::Message)?;
+    if after.as_ref() == Some(&before) || before.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    Ok(Some((before, after)))
 }
 
 pub fn read(
-    _data_dir: &Path,
+    data_dir: &Path,
     store: &Store,
     profile_id: &str,
     provider_id: &str,
 ) -> AppResult<ProviderConfigView> {
     let profile = store.get_profile(profile_id)?;
-    read_for_profile(_data_dir, store, &profile, provider_id)
+    read_for_profile(data_dir, store, &profile, provider_id)
 }
 
 pub fn reveal_key(store: &Store, profile_id: &str, provider_id: &str) -> AppResult<String> {
@@ -119,19 +162,16 @@ pub fn save(
     if provider_id.eq_ignore_ascii_case(OFFICIAL_ID) {
         return Err(AppError::Message("官方供应商不支持编辑 API 密钥".into()));
     }
+    check_profile_path(&profile)?;
+    let _lock = acquire_home_lock(data_dir, &profile.id)?;
+    let existing = store.get_provider_config(&input.profile_id, provider_id)?;
     let api_key = input
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            store
-                .get_provider_config(&input.profile_id, provider_id)
-                .ok()
-                .flatten()
-                .map(|value| value.api_key)
-        })
+        .or_else(|| existing.map(|row| row.api_key))
         .ok_or_else(|| AppError::Message("API 密钥不能为空".into()))?;
     let raw_url = input
         .base_url
@@ -142,32 +182,10 @@ pub fn save(
         .ok_or_else(|| AppError::Message("API 地址不能为空".into()))?;
     let base_url = normalize_url(raw_url)?;
 
-    let _lock = acquire_home_lock(data_dir, &profile.id)?;
-    check_profile_path(&profile)?;
-    let parsed = main_values(&read_optional(&profile.home_path().join("config.toml"))?);
-    let conflicting_file_id = parsed
-        .get("model_providers")
-        .and_then(toml::Value::as_table)
-        .and_then(|providers| {
-            providers
-                .keys()
-                .find(|existing| {
-                    existing.eq_ignore_ascii_case(provider_id) && existing.as_str() != provider_id
-                })
-                .cloned()
-        });
-    let conflicting_database_id = store
-        .list_provider_configs(&input.profile_id)?
-        .into_iter()
-        .map(|value| value.provider_id)
-        .find(|existing| {
-            existing.eq_ignore_ascii_case(provider_id) && existing.as_str() != provider_id
-        });
-    if let Some(existing) = conflicting_file_id.or(conflicting_database_id) {
-        return Err(AppError::Message(format!(
-            "供应商 ID 与已有配置 {existing} 仅大小写不同，请使用其他 ID"
-        )));
-    }
+    // The draft is local. A temporarily inaccessible primary file is checked again on apply.
+    let parsed = crate::discovery::read_toml(&profile.home_path().join("config.toml"))
+        .unwrap_or_else(|| toml::Value::Table(Default::default()));
+    validate_unique_id(store, &input.profile_id, provider_id, &parsed)?;
     let timestamp = Utc::now().to_rfc3339();
     let row = ProviderConfigRow {
         profile_id: input.profile_id.clone(),
@@ -192,11 +210,13 @@ pub fn switch(
 ) -> AppResult<ProviderSwitchResult> {
     // A previous process may have stopped between the two file replacements.
     // Resolve that durable transaction before accepting another write.
-    recover_transactions(data_dir, store)?;
     let profile = store.get_profile(profile_id)?;
-    let home = profile.home_path();
     let _lock = acquire_home_lock(data_dir, &profile.id)?;
+    recover_profile(data_dir, store, &profile)?;
+    let home = profile.home_path();
     check_profile_path(&profile)?;
+    check_switch_files(&home)?;
+    validate_provider_id(provider_id)?;
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let config_before = read_file(&config_path)?;
@@ -205,39 +225,51 @@ pub fn switch(
     let auth_existed = auth_before.is_some();
     let config_before = config_before.unwrap_or_default();
     let auth_before = auth_before.unwrap_or_default();
+    validate_unique_id(store, profile_id, provider_id, &main_values(&config_before))?;
     // Keep the exact same official login that the transaction will replace.
     save_official_snapshot(data_dir, store, &profile, &auth_before)?;
 
     let document = main_document(&config_before);
     let source_eligible = mcp_configuration::document_is_eligible(&document);
+    let has_image_server = document
+        .get("mcp_servers")
+        .and_then(Item::as_table_like)
+        .is_some_and(|servers| servers.contains_key("generate_image"));
     let mut target = build_switch_target(store, &profile, provider_id, document)?;
     let keep_image = source_eligible
         && mcp_configuration::provider_is_eligible(&target.config).map_err(AppError::Message)?;
-    let agents_path = home.join("AGENTS.md");
+    let mut warning = None;
     let agents_update = if keep_image {
         None
     } else {
-        crate::mcp::reject_link(&agents_path)?;
-        let before = match fs::read(&agents_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let after =
-            mcp_configuration::remove_image_agents_rules(before.as_deref().unwrap_or_default())
-                .map_err(AppError::Message)?;
+        // Disabling the server is mandatory. Its optional instructions may be
+        // inaccessible, and must never cause us to overwrite an unrelated file.
         target.config = mcp_configuration::remove_image_configuration(&target.config)
             .map_err(AppError::Message)?;
-        Some((before, after))
+        if !has_image_server {
+            None
+        } else {
+            match image_rule_update(&home.join("AGENTS.md")) {
+                Ok(change) => change,
+                Err(_) => {
+                    warning = Some(RULES_WARNING.into());
+                    None
+                }
+            }
+        }
     };
     if profile.discovery_state == "pending" {
         fs::create_dir_all(&home)?;
         check_profile_path(&profile)?;
+        check_switch_files(&home)?;
     }
     let transaction_id = Uuid::new_v4().to_string();
-    let transaction_dir = data_dir.join("transactions").join(&transaction_id);
+    let transactions = data_dir.join("transactions");
+    crate::discovery::check_directory(&transactions).map_err(AppError::InvalidPath)?;
+    fs::create_dir_all(&transactions)?;
+    let transaction_dir = transactions.join(&transaction_id);
+    fs::create_dir(&transaction_dir)?;
     let staged = (|| -> AppResult<ProviderSwitchTransactionRow> {
-        fs::create_dir_all(&transaction_dir)?;
         set_private_directory_permissions(&transaction_dir)?;
         let config_backup = transaction_dir.join("config.before");
         let auth_backup = transaction_dir.join("auth.before");
@@ -257,6 +289,7 @@ pub fn switch(
         }
         let agents_change = agents_update
             .map(|(before, after)| -> AppResult<AgentsFileChange> {
+                let before = Some(before);
                 let backup = transaction_dir.join("agents.before");
                 let candidate = transaction_dir.join("agents.after");
                 for (path, bytes) in [(&backup, &before), (&candidate, &after)] {
@@ -294,11 +327,20 @@ pub fn switch(
         store.insert_switch_transaction(&transaction)?;
         Ok(transaction)
     })();
-    let transaction = staged.inspect_err(|_| {
+    let mut transaction = staged.inspect_err(|_| {
         let _ = fs::remove_dir_all(&transaction_dir);
     })?;
 
-    let result = commit_switch_transaction(store, &transaction);
+    let mut result = commit_switch_transaction(store, &transaction);
+    if matches!(result, Err(AppError::RulesWrite(_))) {
+        // Never retry a conflict, a failed hash check, or a failed rollback.
+        restore_transaction(&transaction)?;
+        store.retry_without_rules(&transaction.id)?;
+        transaction.agents_change = None;
+        transaction.phase = "prepared".into();
+        warning = Some(RULES_WARNING.into());
+        result = commit_switch_transaction(store, &transaction);
+    }
     match result {
         Ok(()) => {
             finish_transaction(store, &transaction)?;
@@ -333,7 +375,7 @@ pub fn switch(
                 config_file: config_path.to_string_lossy().to_string(),
                 auth_file: auth_path.to_string_lossy().to_string(),
                 restarted: false,
-                warning: None,
+                warning,
             })
         }
         Err(error) => {
@@ -364,7 +406,7 @@ fn build_switch_target(
         set_main_fields(&mut document, OFFICIAL_ID);
         if let Some(snapshot) = store.get_official_snapshot(&profile.id)? {
             let path = PathBuf::from(snapshot.snapshot_path);
-            crate::mcp::reject_link(&path)?;
+            check_snapshot_path(&path)?;
             let bytes = read_file(&path)?;
             if bytes.as_ref().is_some_and(|content| {
                 digest(content) != snapshot.source_sha256 || !is_oauth_auth(content)
@@ -428,11 +470,73 @@ fn commit_switch_transaction(
     Ok(())
 }
 
-pub fn recover_transactions(data_dir: &Path, store: &Store) -> AppResult<()> {
-    for transaction in store.list_pending_switch_transactions()? {
-        let _lock = acquire_home_lock(data_dir, &transaction.profile_id)?;
-        crate::discovery::check_home_path(Path::new(&transaction.codex_home))
-            .map_err(AppError::InvalidPath)?;
+pub fn recover_all(data_dir: &Path, store: &Store) -> AppResult<Vec<ProfileIssue>> {
+    let mut issues = Vec::new();
+    for profile_id in store.pending_profile_ids()? {
+        if let Err(error) = retry_recovery(data_dir, store, &profile_id) {
+            issues.push(ProfileIssue {
+                profile_id,
+                message: format!("供应商切换恢复失败：{error}"),
+            });
+        }
+    }
+    Ok(issues)
+}
+
+fn retry_recovery(data_dir: &Path, store: &Store, profile_id: &str) -> AppResult<()> {
+    let _lock = acquire_home_lock(data_dir, profile_id)?;
+    let profile = store.get_profile(profile_id)?;
+    recover_profile(data_dir, store, &profile)
+}
+
+fn check_recovery_paths(
+    data_dir: &Path,
+    profile: &Profile,
+    transaction: &ProviderSwitchTransactionRow,
+) -> AppResult<()> {
+    let home = Path::new(&transaction.codex_home);
+    if home != profile.home_path()
+        || !matches!(Path::new(&transaction.id).file_name(), Some(name) if name == transaction.id.as_str())
+    {
+        return Err(AppError::InvalidPath(
+            "切换事务与配置目录不匹配，已保留事务".into(),
+        ));
+    }
+    check_switch_files(home)?;
+    if !home.is_dir() {
+        return Err(AppError::InvalidPath("切换事务的配置目录不可用".into()));
+    }
+    let base = data_dir.join("transactions");
+    let dir = base.join(&transaction.id);
+    crate::discovery::check_directory(&base).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_directory(&dir).map_err(AppError::InvalidPath)?;
+    let check_path = |path: &str, expected: &str| -> AppResult<()> {
+        if Path::new(path) != dir.join(expected) {
+            return Err(AppError::InvalidPath(
+                "切换事务文件与备份目录不匹配，已保留事务".into(),
+            ));
+        }
+        Ok(())
+    };
+    check_path(&transaction.config_backup_path, "config.before")?;
+    check_path(&transaction.auth_backup_path, "auth.before")?;
+    if !transaction.config_candidate_path.is_empty() {
+        check_path(&transaction.config_candidate_path, "config.after")?;
+    }
+    if !transaction.auth_candidate_path.is_empty() {
+        check_path(&transaction.auth_candidate_path, "auth.after")?;
+    }
+    if let Some(change) = &transaction.agents_change {
+        check_path(&change.backup_path, "agents.before")?;
+        check_path(&change.candidate_path, "agents.after")?;
+    }
+    Ok(())
+}
+
+// Caller owns the lock for this one home, including during normal switches.
+fn recover_profile(data_dir: &Path, store: &Store, profile: &Profile) -> AppResult<()> {
+    for transaction in store.pending_switches(&profile.id)? {
+        check_recovery_paths(data_dir, profile, &transaction)?;
         // Interrupted three-file switches roll back together, including removed rules.
         if transaction.agents_change.is_some() {
             restore_transaction(&transaction)?;
@@ -545,9 +649,12 @@ fn apply_agents_target(transaction: &ProviderSwitchTransactionRow) -> AppResult<
     }
     if let Some(hash) = &change.expected_sha256 {
         let candidate = read_and_verify(Path::new(&change.candidate_path), hash, "规则候选文件")?;
-        write_atomic(&path, &candidate)?;
+        write_atomic(&path, &candidate).map_err(|e| match e {
+            AppError::Io(io) => AppError::RulesWrite(io),
+            other => other,
+        })?;
     } else if path.exists() {
-        fs::remove_file(&path)?;
+        fs::remove_file(&path).map_err(AppError::RulesWrite)?;
         sync_parent(&path)?;
     }
     if checked_file_hash(&path)? != change.expected_sha256 {
@@ -557,7 +664,7 @@ fn apply_agents_target(transaction: &ProviderSwitchTransactionRow) -> AppResult<
 }
 
 fn checked_file_hash(path: &Path) -> AppResult<Option<String>> {
-    crate::mcp::reject_link(path)?;
+    crate::discovery::check_file(path).map_err(AppError::InvalidPath)?;
     match fs::read(path) {
         Ok(bytes) => Ok(Some(digest(&bytes))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -586,7 +693,7 @@ fn original_file_hash(path: &Path, existed: bool) -> AppResult<Option<String>> {
 
 fn check_transaction_files(transaction: &ProviderSwitchTransactionRow) -> AppResult<()> {
     let home = Path::new(&transaction.codex_home);
-    crate::discovery::check_home_path(home).map_err(AppError::InvalidPath)?;
+    check_switch_files(home)?;
     let current = checked_file_hash(&home.join("config.toml"))?;
     let before = original_file_hash(
         Path::new(&transaction.config_backup_path),
@@ -660,15 +767,21 @@ fn finish_transaction(store: &Store, transaction: &ProviderSwitchTransactionRow)
     Ok(())
 }
 
-pub fn poll_official_snapshots(data_dir: &Path) -> AppResult<()> {
+pub fn poll_official_snapshots(data_dir: &Path) -> AppResult<Vec<ProfileIssue>> {
     let store = Store::open(data_dir)?;
+    let mut issues = Vec::new();
     for profile in store.list_active_profiles()? {
         let Ok(_lock) = acquire_home_lock(data_dir, &profile.id) else {
             continue;
         };
-        capture_official_snapshot_locked(data_dir, &store, &profile)?;
+        if let Err(error) = capture_official_snapshot_locked(data_dir, &store, &profile) {
+            issues.push(ProfileIssue {
+                profile_id: profile.id,
+                message: format!("官方认证备份不可用：{error}"),
+            });
+        }
     }
-    Ok(())
+    Ok(issues)
 }
 
 pub fn start_official_snapshot_watcher(data_dir: PathBuf) {
@@ -746,23 +859,27 @@ fn refresh_watched_homes(
     profiles: &mut HashMap<PathBuf, Profile>,
 ) -> AppResult<()> {
     let store = Store::open(data_dir)?;
-    let next_profiles = store
+    let mut next_profiles = store
         .list_active_profiles()?
         .into_iter()
-        .filter(|profile| profile.home_path().is_dir())
+        .filter(|profile| check_profile_path(profile).is_ok())
         .map(|profile| (normalized_path(&profile.home_path()), profile))
         .collect::<HashMap<_, _>>();
-    let next_homes = next_profiles.keys().cloned().collect::<HashSet<_>>();
+    let mut next_homes = next_profiles.keys().cloned().collect::<HashSet<_>>();
 
     for home in watched_homes.difference(&next_homes) {
         let _ = watcher.unwatch(home);
     }
-    for home in next_homes.difference(watched_homes) {
-        watcher
-            .watch(home, RecursiveMode::NonRecursive)
-            .map_err(|error| {
-                AppError::Message(format!("无法监听存储位置 {}: {error}", home.display()))
-            })?;
+    for home in next_homes
+        .difference(watched_homes)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if let Err(error) = watcher.watch(&home, RecursiveMode::NonRecursive) {
+            eprintln!("auth.json watch registration failed: {error}");
+            next_homes.remove(&home);
+            next_profiles.remove(&home);
+        }
     }
     *watched_homes = next_homes;
     *profiles = next_profiles;
@@ -810,12 +927,33 @@ fn capture_official_snapshot_locked(
     profile: &Profile,
 ) -> AppResult<()> {
     check_profile_path(profile)?;
+    if store.has_pending_switch(&profile.id)? {
+        return Ok(());
+    }
     let auth_path = profile.home_path().join("auth.json");
+    crate::discovery::check_file(&auth_path).map_err(AppError::InvalidPath)?;
     let bytes = match read_stable_file(&auth_path)? {
         Some(bytes) => bytes,
         None => return Ok(()),
     };
     save_official_snapshot(data_dir, store, profile, &bytes)
+}
+
+fn snapshot_file(data_dir: &Path, profile: &Profile) -> PathBuf {
+    data_dir
+        .join("auth-snapshots")
+        .join(path_hash(&profile.home_path()))
+        .join("auth.json")
+}
+
+fn check_snapshot_path(path: &Path) -> AppResult<()> {
+    let dir = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| AppError::InvalidPath("官方凭据备份路径无效".into()))?;
+    crate::discovery::check_directory(dir).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_directory(path.parent().unwrap()).map_err(AppError::InvalidPath)?;
+    crate::discovery::check_file(path).map_err(AppError::InvalidPath)
 }
 
 fn save_official_snapshot(
@@ -828,11 +966,10 @@ fn save_official_snapshot(
     if !is_oauth_auth(bytes) {
         return Ok(());
     }
-    let snapshot_dir = data_dir
-        .join("auth-snapshots")
-        .join(path_hash(&profile.home_path()));
-    fs::create_dir_all(&snapshot_dir)?;
-    let snapshot_path = snapshot_dir.join("auth.json");
+    let snapshot_path = snapshot_file(data_dir, profile);
+    check_snapshot_path(&snapshot_path)?;
+    let snapshot_dir = snapshot_path.parent().unwrap();
+    fs::create_dir_all(snapshot_dir)?;
     let source_sha256 = digest(bytes);
     let source_modified_at = fs::metadata(&auth_path)
         .and_then(|metadata| metadata.modified())
@@ -841,14 +978,25 @@ fn save_official_snapshot(
         .map(|value| value.to_rfc3339());
     let should_write = match store.get_official_snapshot(&profile.id)? {
         Some(value) => {
-            value.source_sha256 != source_sha256 || !Path::new(&value.snapshot_path).is_file()
+            value.source_sha256 != source_sha256
+                || Path::new(&value.snapshot_path) != snapshot_path
+                || checked_file_hash(&snapshot_path)?.as_deref() != Some(source_sha256.as_str())
         }
         None => true,
     };
     if should_write {
-        write_atomic(&snapshot_path, bytes)?;
-        if let Err(error) = set_snapshot_permissions(&snapshot_dir, &snapshot_path) {
-            let _ = fs::remove_file(&snapshot_path);
+        // Leave the previous backup intact if writing or restricting access fails.
+        let staged = snapshot_dir.join(format!("auth-{}.tmp", Uuid::new_v4()));
+        let result = (|| -> AppResult<()> {
+            write_atomic(&staged, bytes)?;
+            set_snapshot_permissions(snapshot_dir, &staged)?;
+            verify_file_hash(&staged, &source_sha256, "官方凭据备份")?;
+            replace_file(&staged, &snapshot_path)?;
+            sync_parent(&snapshot_path)?;
+            verify_file_hash(&snapshot_path, &source_sha256, "官方凭据备份")
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&staged);
             return Err(error);
         }
         store.save_official_snapshot(&OfficialSnapshotRow {
@@ -895,7 +1043,7 @@ fn read_stable_file(path: &Path) -> AppResult<Option<Vec<u8>>> {
 }
 
 fn read_for_profile(
-    _data_dir: &Path,
+    data_dir: &Path,
     store: &Store,
     profile: &Profile,
     provider_id: &str,
@@ -904,7 +1052,25 @@ fn read_for_profile(
     let home = profile.home_path();
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
-    let config_bytes = read_optional(&config_path)?;
+    let mut switch_blocked_reason = store
+        .has_pending_switch(&profile.id)?
+        .then(|| "当前目录存在未完成的供应商切换，请刷新后重试".to_string());
+    // Local drafts remain readable even when the matching on-disk file is unsafe.
+    let mut read_available = |path: &Path| {
+        crate::discovery::check_file(path)
+            .map_err(AppError::InvalidPath)
+            .and_then(|_| read_optional(path))
+            .map_err(|e| {
+                switch_blocked_reason.get_or_insert_with(|| {
+                    format!(
+                        "{} 读取失败：{e}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                });
+            })
+            .ok()
+    };
+    let config_bytes = read_available(&config_path).unwrap_or_default();
     let parsed = main_values(&config_bytes);
     let provider = parsed
         .get("model_providers")
@@ -919,28 +1085,39 @@ fn read_for_profile(
                 .and_then(toml::Value::as_str)
                 .map(str::to_string)
         });
-    let auth_bytes = read_optional(&auth_path)?;
-    let auth = serde_json::from_slice::<JsonValue>(&auth_bytes).ok();
+    let auth_file = read_available(&auth_path);
+    let auth_bytes = auth_file.as_deref().unwrap_or_default();
+    let auth = serde_json::from_slice::<JsonValue>(auth_bytes).ok();
     let api_key = auth
         .as_ref()
         .and_then(|value| value.get("OPENAI_API_KEY"))
         .and_then(JsonValue::as_str)
         .filter(|value| !value.is_empty());
-    let oauth = is_oauth_auth(&auth_bytes);
+    let oauth = is_oauth_auth(auth_bytes);
     let auth_storage = parsed
         .get("cli_auth_credentials_store")
         .and_then(toml::Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| "unknown".into());
-    let snapshot = store.get_official_snapshot(&profile.id)?;
+    let official = provider_id.eq_ignore_ascii_case(OFFICIAL_ID);
+    let snapshot = if official {
+        store.get_official_snapshot(&profile.id)?
+    } else {
+        None
+    };
     let snapshot_status = snapshot
         .as_ref()
         .map(|value| {
             let path = Path::new(&value.snapshot_path);
+            if check_snapshot_path(path).is_err() {
+                return "conflict";
+            }
             match fs::read(path) {
-                Ok(bytes) if digest(&bytes) == value.source_sha256 => "available",
-                Ok(_) => "conflict",
-                Err(_) => "missing",
+                Ok(bytes) if digest(&bytes) == value.source_sha256 && is_oauth_auth(&bytes) => {
+                    "available"
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
+                _ => "conflict",
             }
         })
         .unwrap_or("missing");
@@ -952,11 +1129,14 @@ fn read_for_profile(
     let current_provider = configured_provider
         .as_deref()
         .unwrap_or(&profile.provider_id);
-    let is_current = current_provider.eq_ignore_ascii_case(provider_id);
+    let is_current =
+        crate::profiles::provider_id(current_provider) == crate::profiles::provider_id(provider_id);
     let match_database = row
         .as_ref()
         .is_some_and(|_| is_current && db_key == config_key && db_key == api_key);
-    let auth_kind = if oauth {
+    let auth_kind = if auth_file.is_none() {
+        "unknown"
+    } else if oauth {
         "oauth"
     } else if provider
         .and_then(|value| value.get("env_key"))
@@ -971,9 +1151,15 @@ fn read_for_profile(
     } else {
         "missing"
     };
-    let official = provider_id.eq_ignore_ascii_case(OFFICIAL_ID);
     let configured = official || row.is_some();
-    let can_switch = configured && !(official && snapshot_status == "conflict");
+    if oauth && check_snapshot_path(&snapshot_file(data_dir, profile)).is_err() {
+        switch_blocked_reason
+            .get_or_insert_with(|| "无法安全备份当前官方登录，请检查备份路径".into());
+    }
+    if official && snapshot_status == "conflict" {
+        switch_blocked_reason.get_or_insert_with(|| "官方凭据快照完整性校验失败".into());
+    }
+    let can_switch = configured && switch_blocked_reason.is_none();
     let has_pending_changes = if official {
         is_current
             && can_switch
@@ -1032,6 +1218,7 @@ fn read_for_profile(
         api_key_masked: row.as_ref().map(|value| mask_key(&value.api_key)),
         managed_by_tool: row.as_ref().is_some_and(|value| value.managed_by_tool),
         configured,
+        switch_blocked_reason,
         can_switch,
         has_pending_changes,
         config_fingerprint: digest(&config_bytes),
@@ -1222,6 +1409,7 @@ fn restore_transaction(transaction: &ProviderSwitchTransactionRow) -> AppResult<
 }
 
 fn read_and_verify(path: &Path, expected: &str, label: &str) -> AppResult<Vec<u8>> {
+    crate::discovery::check_file(path).map_err(AppError::InvalidPath)?;
     let bytes =
         fs::read(path).map_err(|error| AppError::Message(format!("无法读取{label}: {error}")))?;
     if digest(&bytes) != expected {
@@ -1240,9 +1428,18 @@ fn verify_file_hash(path: &Path, expected: &str, label: &str) -> AppResult<()> {
 }
 
 pub(crate) fn acquire_home_lock(data_dir: &Path, profile_id: &str) -> AppResult<File> {
+    if profile_id.is_empty()
+        || !profile_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(AppError::InvalidPath("无效的配置目录标识".into()));
+    }
     let locks = data_dir.join("locks");
+    crate::discovery::check_directory(&locks).map_err(AppError::InvalidPath)?;
     fs::create_dir_all(&locks)?;
     let path = locks.join(format!("{profile_id}.provider.lock"));
+    crate::discovery::check_file(&path).map_err(AppError::InvalidPath)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1935,6 +2132,9 @@ mod tests {
         fs::write(&config_candidate, config_after).unwrap();
         fs::write(&auth_candidate, auth_after).unwrap();
         let store = Store::open(&data_dir).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", "openai"))
+            .unwrap();
         let transaction = ProviderSwitchTransactionRow {
             id: "transaction".into(),
             profile_id: "profile".into(),
@@ -1955,11 +2155,11 @@ mod tests {
         };
         store.insert_switch_transaction(&transaction).unwrap();
 
-        recover_transactions(&data_dir, &store).unwrap();
+        retry_recovery(&data_dir, &store, "profile").unwrap();
 
         assert_eq!(fs::read(home.join("config.toml")).unwrap(), config_after);
         assert_eq!(fs::read(home.join("auth.json")).unwrap(), auth_after);
-        assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+        assert!(store.pending_profile_ids().unwrap().is_empty());
         assert!(!transaction_dir.exists());
     }
 
@@ -2038,7 +2238,7 @@ mod tests {
                 let auth: JsonValue =
                     serde_json::from_slice(&fs::read(home.join("auth.json")).unwrap()).unwrap();
                 assert_eq!(auth, json!({ "OPENAI_API_KEY": "second-key" }));
-                assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+                assert!(store.pending_profile_ids().unwrap().is_empty());
             }
         }
     }
@@ -2089,7 +2289,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn locked_agents_rolls_back_provider_config_and_auth() {
+    fn locked_agents_rolls_back_before_switching_without_rules() {
         use std::os::windows::fs::OpenOptionsExt;
         let (_temp, data, home, store) = image_switch_fixture(true, false);
         let before: Vec<_> = ["config.toml", "auth.json", "AGENTS.md"]
@@ -2101,11 +2301,15 @@ mod tests {
             .share_mode(1)
             .open(home.join("AGENTS.md"))
             .unwrap();
-        assert!(switch(&data, &store, "profile", "second").is_err());
-        for (name, bytes) in ["config.toml", "auth.json", "AGENTS.md"].iter().zip(before) {
-            assert_eq!(fs::read(home.join(name)).unwrap(), bytes);
-        }
-        assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+        let result = switch(&data, &store, "profile", "second").unwrap();
+        assert_eq!(result.warning.as_deref(), Some(RULES_WARNING));
+        assert_ne!(fs::read(home.join("config.toml")).unwrap(), before[0]);
+        assert_ne!(fs::read(home.join("auth.json")).unwrap(), before[1]);
+        assert_eq!(fs::read(home.join("AGENTS.md")).unwrap(), before[2]);
+        assert!(!fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .contains("generate_image"));
+        assert!(store.pending_profile_ids().unwrap().is_empty());
         drop(locked);
     }
 
@@ -2196,11 +2400,11 @@ mod tests {
             store
                 .update_switch_transaction_phase(&transaction.id, phase)
                 .unwrap();
-            recover_transactions(&data, &store).unwrap();
+            retry_recovery(&data, &store, "profile").unwrap();
             for (name, bytes) in ["config.toml", "auth.json", "AGENTS.md"].iter().zip(before) {
                 assert_eq!(fs::read(home.join(name)).unwrap(), bytes);
             }
-            assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+            assert!(store.pending_profile_ids().unwrap().is_empty());
         }
     }
 
@@ -2211,12 +2415,12 @@ mod tests {
             let transaction = staged_image_transaction(&data, &home, &store);
             commit_switch_transaction(&store, &transaction).unwrap();
             fs::write(home.join(name), b"external change").unwrap();
-            assert!(recover_transactions(&data, &store)
+            assert!(retry_recovery(&data, &store, "profile")
                 .unwrap_err()
                 .to_string()
                 .contains("不能覆盖"));
             assert_eq!(fs::read(home.join(name)).unwrap(), b"external change");
-            assert_eq!(store.list_pending_switch_transactions().unwrap().len(), 1);
+            assert_eq!(store.pending_profile_ids().unwrap().len(), 1);
         }
     }
 
@@ -2246,6 +2450,9 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
         let store = Store::open(&data_dir).unwrap();
+        store
+            .insert_profile(&test_profile(&home, "profile", "openai"))
+            .unwrap();
         let transaction = ProviderSwitchTransactionRow {
             id: "broken".into(),
             profile_id: "profile".into(),
@@ -2269,8 +2476,8 @@ mod tests {
         };
         store.insert_switch_transaction(&transaction).unwrap();
 
-        assert!(recover_transactions(&data_dir, &store).is_err());
-        assert_eq!(store.list_pending_switch_transactions().unwrap().len(), 1);
+        assert!(retry_recovery(&data_dir, &store, "profile").is_err());
+        assert_eq!(store.pending_profile_ids().unwrap().len(), 1);
     }
 
     #[test]
@@ -2295,6 +2502,9 @@ mod tests {
         fs::write(&config_candidate, config_after).unwrap();
         let store = Store::open(&data_dir).unwrap();
         store
+            .insert_profile(&test_profile(&home, "profile", "openai"))
+            .unwrap();
+        store
             .insert_switch_transaction(&ProviderSwitchTransactionRow {
                 id: "external-change".into(),
                 profile_id: "profile".into(),
@@ -2315,11 +2525,11 @@ mod tests {
             })
             .unwrap();
 
-        let error = recover_transactions(&data_dir, &store).unwrap_err();
+        let error = retry_recovery(&data_dir, &store, "profile").unwrap_err();
 
         assert!(error.to_string().contains("外部文件改动"));
         assert_eq!(fs::read(home.join("config.toml")).unwrap(), external_config);
-        assert_eq!(store.list_pending_switch_transactions().unwrap().len(), 1);
+        assert_eq!(store.pending_profile_ids().unwrap().len(), 1);
     }
 
     #[test]
@@ -2480,7 +2690,7 @@ mod tests {
             b"model = 'keep'"
         );
         assert!(home.join("auth.json").is_dir());
-        assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+        assert!(store.pending_profile_ids().unwrap().is_empty());
     }
 
     #[cfg(windows)]
@@ -2512,7 +2722,177 @@ mod tests {
             assert!(switch(temp.path(), &store, "profile", "relay").is_err());
             assert_eq!(read_file(&config).unwrap().as_deref(), before);
             assert_eq!(fs::read(&auth).unwrap(), b"previous");
-            assert!(store.list_pending_switch_transactions().unwrap().is_empty());
+            assert!(store.pending_profile_ids().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn unsafe_primary_files_only_block_applying_drafts_until_fixed() {
+        for name in ["auth.json", "config.toml"] {
+            let (_temp, data, home, store) = image_switch_fixture(false, false);
+            let path = home.join(name);
+            let before = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            let view = save(
+                &data,
+                &store,
+                ProviderConfigInput {
+                    profile_id: "profile".into(),
+                    provider_id: "new".into(),
+                    api_key: Some("draft-key".into()),
+                    base_url: Some("https://example.invalid".into()),
+                    template: None,
+                },
+            )
+            .unwrap();
+            assert!(!view.can_switch);
+            assert!(view.switch_blocked_reason.unwrap().contains(name));
+            assert_eq!(reveal_key(&store, "profile", "new").unwrap(), "draft-key");
+            assert!(switch(&data, &store, "profile", "new").is_err());
+            assert!(path.is_dir());
+            fs::remove_dir(&path).unwrap();
+            fs::write(&path, before).unwrap();
+            assert!(read(&data, &store, "profile", "new").unwrap().can_switch);
+            switch(&data, &store, "profile", "new").unwrap();
+        }
+    }
+
+    #[test]
+    fn apply_rechecks_ids_after_draft_creation_and_normalizes_the_official_provider() {
+        let (_temp, data, home, store) = image_switch_fixture(false, false);
+        let config = home.join("config.toml");
+        let modified =
+            "model_provider = 'OpenAI'\n[model_providers.OpenAI]\n[model_providers.SECOND]\n";
+        fs::write(&config, modified).unwrap();
+        assert!(switch(&data, &store, "profile", "second")
+            .unwrap_err()
+            .to_string()
+            .contains("大小写"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), modified);
+        switch(&data, &store, "profile", "openai").unwrap();
+        assert_eq!(
+            main_values(&fs::read(config).unwrap())["model_provider"].as_str(),
+            Some("openai")
+        );
+    }
+
+    #[test]
+    fn invalid_or_linked_rules_leave_the_original_intact_but_disable_the_server() {
+        for linked in [false, true] {
+            let (temp, data, home, store) = image_switch_fixture(true, false);
+            let path = home.join("AGENTS.md");
+            let broken = "<!-- ChatGPT账号工具:generate-image:start -->\nkeep this\n";
+            if linked {
+                fs::remove_file(&path).unwrap();
+                let outside = temp.path().join("outside");
+                fs::create_dir(&outside).unwrap();
+                crate::link_test_directory(&outside, &path);
+            } else {
+                fs::write(&path, broken).unwrap();
+            }
+            let result = switch(&data, &store, "profile", "second").unwrap();
+            assert_eq!(result.warning.as_deref(), Some(RULES_WARNING));
+            if linked {
+                assert!(crate::discovery::is_link_or_reparse(
+                    &fs::symlink_metadata(&path).unwrap()
+                ));
+            } else {
+                assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+            }
+            assert!(!fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .contains("generate_image"));
+            assert!(store.pending_profile_ids().unwrap().is_empty());
+            // No image registration remains: ordinary switching ignores AGENTS.md.
+            assert!(switch(&data, &store, "profile", "openai")
+                .unwrap()
+                .warning
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn a_conflict_preserves_its_transaction_without_restricting_another_home() {
+        let (temp, data, home, store) = image_switch_fixture(true, false);
+        let transaction = staged_image_transaction(&data, &home, &store);
+        let original = fs::read(home.join("config.toml")).unwrap();
+        fs::write(home.join("config.toml"), "model_provider = 'external'").unwrap();
+        let other = temp.path().join("second");
+        fs::create_dir(&other).unwrap();
+        store
+            .insert_profile(&test_profile(&other, "other", "openai"))
+            .unwrap();
+        let issues = recover_all(&data, &store).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].profile_id, "profile");
+        assert!(!read(&data, &store, "profile", "second").unwrap().can_switch);
+        switch(&data, &store, "other", "openai").unwrap();
+        assert!(store.has_pending_switch("profile").unwrap());
+        assert!(Path::new(&transaction.config_backup_path).exists());
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            "model_provider = 'external'"
+        );
+        fs::write(home.join("config.toml"), original).unwrap();
+        retry_recovery(&data, &store, "profile").unwrap();
+        assert!(!store.has_pending_switch("profile").unwrap());
+        assert!(read(&data, &store, "profile", "second").unwrap().can_switch);
+    }
+
+    #[test]
+    fn a_broken_snapshot_location_cannot_lose_a_login_or_block_another_backup() {
+        let (temp, data, home, store) = image_switch_fixture(false, false);
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        store
+            .insert_profile(&test_profile(&other, "other", "openai"))
+            .unwrap();
+        let official = br#"{"tokens":{"access_token":"test-only"}}"#;
+        for path in [&home, &other] {
+            fs::write(path.join("auth.json"), official).unwrap();
+        }
+        let snapshot = snapshot_file(&data, &store.get_profile("profile").unwrap());
+        fs::create_dir_all(&snapshot).unwrap();
+        let issues = poll_official_snapshots(&data).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].profile_id, "profile");
+        assert!(store.get_official_snapshot("other").unwrap().is_some());
+        assert!(!read(&data, &store, "profile", "second").unwrap().can_switch);
+        assert!(switch(&data, &store, "profile", "second").is_err());
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), official);
+        fs::remove_dir(&snapshot).unwrap();
+        assert!(poll_official_snapshots(&data).unwrap().is_empty());
+        fs::write(&snapshot, "damaged").unwrap();
+        switch(&data, &store, "profile", "second").unwrap();
+        assert_eq!(fs::read(&snapshot).unwrap(), official);
+    }
+
+    #[test]
+    fn recovery_never_uses_another_profiles_home_or_backup_directory() {
+        let (temp, data, home, store) = image_switch_fixture(true, false);
+        let mut tx = staged_image_transaction(&data, &home, &store);
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let original = fs::read(home.join("config.toml")).unwrap();
+        tx.codex_home = other.to_string_lossy().into_owned();
+        store.delete_switch_transaction(&tx.id).unwrap();
+        store.insert_switch_transaction(&tx).unwrap();
+        assert!(retry_recovery(&data, &store, "profile")
+            .unwrap_err()
+            .to_string()
+            .contains("不匹配"));
+        assert!(store.has_pending_switch("profile").unwrap());
+        tx.codex_home = home.to_string_lossy().into_owned();
+        tx.config_backup_path = other.join("config.before").to_string_lossy().into_owned();
+        store.delete_switch_transaction(&tx.id).unwrap();
+        store.insert_switch_transaction(&tx).unwrap();
+        assert!(retry_recovery(&data, &store, "profile")
+            .unwrap_err()
+            .to_string()
+            .contains("不匹配"));
+        assert!(store.has_pending_switch("profile").unwrap());
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+        assert_eq!(fs::read(home.join("config.toml")).unwrap(), original);
     }
 }

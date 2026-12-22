@@ -64,7 +64,7 @@ describe("portrait ChatGPT relay workspace", () => {
     expect(official.text()).not.toContain("API 地址");
     expect(official.text()).not.toContain("API 密钥");
     expect(official.findAll(".card-action-button").map((button) => button.text()))
-      .toEqual(["会话清理", "刷新"]);
+      .toEqual(["刷新"]);
     expect(relay).toBeDefined();
     expect(relay!.text()).not.toContain("供应商类型");
     expect(relay!.text()).toContain("API 地址");
@@ -73,12 +73,12 @@ describe("portrait ChatGPT relay workspace", () => {
     expect(relay!.find(".provider-card-meta").exists()).toBe(true);
     expect(relay!.find(".provider-card-stats").exists()).toBe(true);
     expect(relay!.findAll(".card-action-button").map((button) => button.text()))
-      .toEqual(["修改配置", "会话恢复", "会话清理", "刷新"]);
+      .toEqual(["修改配置", "会话恢复", "刷新"]);
     const inactiveRelay = cards.find((card) => card !== relay && card.text().includes("711EV"));
     if (inactiveRelay) expect(inactiveRelay.findAll(".card-action-button").map((button) => button.text())).not.toContain("会话恢复");
     const unconfigured = cards.find((card) => card.text().includes("SHUAI-API"));
     expect(unconfigured?.findAll(".card-action-button").map((button) => button.text()))
-      .toEqual(["添加配置", "会话清理", "刷新"]);
+      .toEqual(["添加配置", "刷新"]);
     expect(unconfigured?.find(".card-action-button").find("svg").exists()).toBe(true);
     wrapper.unmount();
   });
@@ -173,7 +173,7 @@ describe("portrait ChatGPT relay workspace", () => {
 
   it("opens the guide only on the active card without reading sessions or restarting the client", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    const sessions = vi.spyOn(backend, "providerWorkspace");
+    const sessions = vi.spyOn(backend, "providerSessionStats");
     const restart = vi.spyOn(backend, "restartCodexClient");
     const wrapper = await mountApp();
     sessions.mockClear();
@@ -192,37 +192,14 @@ describe("portrait ChatGPT relay workspace", () => {
     wrapper.unmount();
   });
 
-  it("requires explicit close confirmation and limits cleanup to openedProviderId", async () => {
-    const childPreview = vi.spyOn(backend, "invalidChildCleanupPreview").mockResolvedValue({
-      profileId: "demo-account", providerId: "custom", items: [{
-        threadId: "current-2", title: "child", providerId: "custom", sourceKind: "internal", updatedAt: null, sizeBytes: 10,
-      }], totalCount: 1, totalBytes: 10,
-    });
-    const execute = vi.spyOn(backend, "invalidChildCleanupExecute").mockResolvedValue({
-      providerId: "custom", deleted: [], failed: [], clientRestarted: false, warning: null,
-    });
+  it("has no local cleanup controls on any provider", async () => {
     const wrapper = await mountApp();
-    const relay = wrapper.findAll(".provider-card").find((card) => card.text().includes("custom"))!;
-    await relay.get('[aria-label="清理当前配置目录下的会话"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.find(".cleanup-modal").exists()).toBe(true);
-    expect(wrapper.get(".cleanup-modal").text()).toContain("会话清理");
-    expect(wrapper.get(".cleanup-modal").findAll(".cleanup-actions button").map((button) => button.text()))
-      .toEqual(["取消", "删除选中"]);
-    await wrapper.get(".cleanup-modal .cleanup-row input").setValue(true);
-    await wrapper.get(".cleanup-modal .primary-button").trigger("click");
-    await flushPromises();
-    expect(childPreview).toHaveBeenCalledWith("demo-account", "custom");
-    expect(wrapper.get(".force-close-modal").text()).toContain("需要关闭 ChatGPT");
-    expect(wrapper.findAll(".force-close-modal button").map((button) => button.text()))
-      .toEqual(["", "取消", "立即关闭"]);
-    await wrapper.get(".force-close-modal .secondary-button").trigger("click");
-    expect(execute).not.toHaveBeenCalled();
-    await wrapper.get(".cleanup-modal .primary-button").trigger("click");
-    await flushPromises();
-    await wrapper.get(".force-close-modal .primary-button").trigger("click");
-    await flushPromises();
-    expect(execute).toHaveBeenCalledWith("demo-account", "custom", ["current-2"], true);
+    expect(wrapper.text()).not.toContain("会话清理");
+    expect(wrapper.find('[aria-label="清理当前配置目录下的会话"]').exists()).toBe(false);
+    expect(wrapper.findAll(".provider-card-actions").map((footer) =>
+      footer.findAll(".card-action-button").map((button) => button.text()))).toEqual([
+      ["刷新"], ["修改配置", "会话恢复", "刷新"], ["修改配置", "刷新"], ["添加配置", "刷新"],
+    ]);
     wrapper.unmount();
   });
 

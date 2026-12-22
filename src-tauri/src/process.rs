@@ -13,11 +13,6 @@ const OFFICIAL_CODEX_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 const CLIENT_START_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct ShutdownOutcome {
-    pub closed: bool,
-    pub executable: Option<String>,
-}
-
 /// Return the explicit CODEX_HOME values exposed by running ChatGPT desktop
 /// processes.  CLI/app-server processes are intentionally excluded so a
 /// command-line invocation cannot be mistaken for the desktop client.
@@ -36,11 +31,6 @@ pub fn running_codex_homes() -> Vec<PathBuf> {
         }
     }
     homes
-}
-
-struct MatchingProcess {
-    pid: u32,
-    executable: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,148 +54,6 @@ enum RestartTarget {
     MacApplication { application: PathBuf },
 }
 
-fn matching_processes(codex_home: &Path, app_path: Option<&str>) -> Vec<MatchingProcess> {
-    let target = normalize(codex_home);
-    let target_executable = app_path.map(normalize_text);
-    let default_home = dirs::home_dir()
-        .map(|path| path.join(".codex"))
-        .is_some_and(|path| normalize(&path) == target);
-    let mut system = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
-    );
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    system
-        .processes()
-        .iter()
-        .filter_map(|(pid, process)| {
-            if pid.as_u32() == std::process::id() {
-                return None;
-            }
-            let name = process.name().to_string_lossy().to_ascii_lowercase();
-            let process_stem = name.strip_suffix(".exe").unwrap_or(&name);
-            let executable = process.exe().map(|path| path.to_string_lossy().to_string());
-            let command = process
-                .cmd()
-                .iter()
-                .map(|part| part.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let environment = process
-                .environ()
-                .iter()
-                .map(|part| part.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("\n");
-            matches_target_client(
-                &target,
-                default_home,
-                target_executable.as_deref(),
-                process_stem,
-                executable.as_deref(),
-                &command,
-                &environment,
-            )
-            .then(|| MatchingProcess {
-                pid: pid.as_u32(),
-                executable,
-            })
-        })
-        .collect()
-}
-
-fn matches_target_client(
-    target_home: &str,
-    default_home: bool,
-    target_executable: Option<&str>,
-    process_stem: &str,
-    executable: Option<&str>,
-    command: &str,
-    environment: &str,
-) -> bool {
-    if !is_desktop_client_process(process_stem, executable) || is_desktop_auxiliary_process(command)
-    {
-        return false;
-    }
-    let haystack = normalize_text(&format!("{command}\n{environment}"));
-    let explicit_home = environment.split('\n').find_map(|value| {
-        let (name, path) = value.split_once('=')?;
-        name.eq_ignore_ascii_case("CODEX_HOME").then_some(path)
-    });
-    if explicit_home
-        .is_some_and(|value| paths_equal(Path::new(value.trim()), Path::new(target_home)))
-    {
-        return true;
-    }
-    // A saved executable path is useful only for the default home.  A custom
-    // home must be explicit on the process, otherwise another ChatGPT instance
-    // could be terminated accidentally.
-    target_executable
-        .zip(executable)
-        .is_some_and(|(target, actual)| {
-            default_home && executable_paths_match(target, actual) && explicit_home.is_none()
-        })
-        || (default_home && explicit_home.is_none() && !haystack.contains("codex_home="))
-}
-
-fn executable_paths_match(expected: &str, actual: &str) -> bool {
-    let expected = normalize_text(expected);
-    let actual = normalize_text(actual);
-    actual == expected
-        || (expected.ends_with(".app")
-            && actual.starts_with(&format!("{}\\contents\\macos\\", expected)))
-}
-
-fn is_desktop_client_process(process_stem: &str, executable: Option<&str>) -> bool {
-    process_stem == "chatgpt"
-        || (process_stem == "codex"
-            && executable
-                .is_some_and(|path| normalize_text(path).contains(".app\\contents\\macos")))
-}
-
-fn is_desktop_auxiliary_process(command: &str) -> bool {
-    command
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .any(|argument| {
-            argument == "--type"
-                || argument.starts_with("--type=")
-                || argument == "app-server"
-                || argument == "--app-server"
-                || argument == "app_server"
-        })
-}
-
-pub fn restart(app_path: Option<&str>, codex_home: &Path) -> AppResult<bool> {
-    let Some(app_path) = app_path.map(str::trim).filter(|path| !path.is_empty()) else {
-        return Ok(false);
-    };
-    let path = Path::new(app_path);
-    #[cfg(target_os = "windows")]
-    let path_may_be_virtualized = is_windows_store_path(path);
-    #[cfg(not(target_os = "windows"))]
-    let path_may_be_virtualized = false;
-    if !path.exists() && !path_may_be_virtualized {
-        return Err(AppError::InvalidPath(format!(
-            "ChatGPT application does not exist: {}",
-            path.display()
-        )));
-    }
-    if !is_restartable_application_path(path) {
-        return Ok(false);
-    }
-
-    let Some(target) = target_from_executable(path) else {
-        return Ok(false);
-    };
-    launch(&target, codex_home)?;
-    if !wait_for_start(&target, codex_home, CLIENT_START_TIMEOUT) {
-        return Err(AppError::Message(
-            "已发送 ChatGPT 启动命令，但未检测到 ChatGPT 进程".into(),
-        ));
-    }
-    Ok(true)
-}
-
 fn wait_for_start(target: &RestartTarget, codex_home: &Path, timeout: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
@@ -215,48 +63,6 @@ fn wait_for_start(target: &RestartTarget, codex_home: &Path, timeout: Duration) 
         thread::sleep(Duration::from_millis(250));
     }
     false
-}
-
-pub fn ensure_stopped(
-    codex_home: &Path,
-    app_path: Option<&str>,
-    force: bool,
-) -> AppResult<ShutdownOutcome> {
-    let processes = matching_processes(codex_home, app_path);
-    let pids = processes
-        .iter()
-        .map(|process| process.pid)
-        .collect::<Vec<_>>();
-    let executable = processes
-        .iter()
-        .find_map(|process| process.executable.clone());
-    if pids.is_empty() {
-        return Ok(ShutdownOutcome {
-            closed: false,
-            executable: None,
-        });
-    }
-    let process_tree_pids = collect_process_tree_pids(&pids);
-    request_graceful_exit(&pids)?;
-    if wait_for_exit(&pids, Duration::from_secs(12)) {
-        return Ok(ShutdownOutcome {
-            closed: true,
-            executable,
-        });
-    }
-    if !force {
-        return Err(AppError::Message(
-            "ChatGPT 客户端未正常退出，请确认后强制关闭并重试".into(),
-        ));
-    }
-    force_exit(&process_tree_pids)?;
-    if !wait_for_exit(&process_tree_pids, Duration::from_secs(5)) {
-        return Err(AppError::Message("ChatGPT 客户端强制关闭后仍在运行".into()));
-    }
-    Ok(ShutdownOutcome {
-        closed: true,
-        executable,
-    })
 }
 
 pub fn force_restart(app_path: Option<&str>, codex_home: &Path) -> AppResult<bool> {
@@ -871,48 +677,6 @@ fn wait_for_exit(pids: &[u32], timeout: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn request_graceful_exit(pids: &[u32]) -> AppResult<()> {
-    for pid in pids {
-        let result = unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error.into());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn request_graceful_exit(pids: &[u32]) -> AppResult<()> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
-    };
-
-    struct Context<'a> {
-        pids: &'a [u32],
-    }
-
-    unsafe extern "system" fn callback(window: HWND, lparam: LPARAM) -> BOOL {
-        let context = &*(lparam as *const Context<'_>);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(window, &mut pid);
-        if context.pids.contains(&pid) {
-            let _ = PostMessageW(window, WM_CLOSE, 0, 0);
-        }
-        1
-    }
-
-    let context = Context { pids };
-    unsafe {
-        EnumWindows(Some(callback), &context as *const Context<'_> as LPARAM);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn force_exit(pids: &[u32]) -> AppResult<()> {
     for pid in pids {
         let result = unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
@@ -954,116 +718,6 @@ fn normalize_text(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn excludes_codex_cli_from_desktop_processes() {
-        assert!(!is_desktop_client_process(
-            "codex",
-            Some(r"C:\Users\tester\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.exe")
-        ));
-        assert!(!is_desktop_client_process("codex", None));
-        assert!(!is_restartable_application_path(Path::new(
-            r"C:\Users\tester\AppData\Roaming\npm\codex.exe",
-        )));
-        #[cfg(target_os = "windows")]
-        assert!(is_restartable_client_path(
-            r"C:\Program Files\OpenAI\ChatGPT\ChatGPT.exe"
-        ));
-        #[cfg(target_os = "macos")]
-        {
-            assert!(!is_restartable_client_path("/usr/local/bin/codex"));
-            assert!(is_restartable_client_path("/Applications/ChatGPT.app"));
-            assert!(is_restartable_client_path(
-                "/Applications/Codex.app/Contents/MacOS/Codex"
-            ));
-        }
-    }
-
-    #[test]
-    fn recognizes_desktop_processes_on_windows_and_macos() {
-        assert!(is_desktop_client_process(
-            "chatgpt",
-            Some(r"C:\Program Files\WindowsApps\OpenAI.Codex\ChatGPT.exe")
-        ));
-        assert!(is_desktop_client_process(
-            "codex",
-            Some("/Applications/Codex.app/Contents/MacOS/Codex")
-        ));
-    }
-
-    #[test]
-    fn custom_home_does_not_match_saved_desktop_path_without_explicit_environment() {
-        let app_path = r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe";
-        assert!(!matches_target_client(
-            r"f:\codex",
-            false,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            "ChatGPT.exe",
-            "",
-        ));
-    }
-
-    #[test]
-    fn explicit_home_matches_saved_desktop_path_for_custom_home() {
-        let app_path = r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe";
-        assert!(matches_target_client(
-            r"f:\codex",
-            false,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            "ChatGPT.exe",
-            r"CODEX_HOME=F:\codex",
-        ));
-    }
-
-    #[test]
-    fn excludes_chromium_auxiliary_processes_from_exit_waiting() {
-        let app_path = r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe";
-        assert!(!matches_target_client(
-            r"f:\codex",
-            true,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            &format!(r#""{app_path}" --type=renderer --renderer-client-id=3"#),
-            "",
-        ));
-        assert!(!matches_target_client(
-            r"f:\codex",
-            true,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            &format!(r#""{app_path}" --type=crashpad-handler"#),
-            "",
-        ));
-        assert!(matches_target_client(
-            r"f:\codex",
-            true,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            &format!(r#""{app_path}""#),
-            "",
-        ));
-    }
-
-    #[test]
-    fn excludes_app_server_processes_from_desktop_matching() {
-        let app_path = r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe";
-        assert!(!matches_target_client(
-            r"f:\codex",
-            true,
-            Some(app_path),
-            "chatgpt",
-            Some(app_path),
-            &format!(r#""{app_path}" app-server --listen stdio://"#),
-            "",
-        ));
-    }
 
     #[test]
     fn normalizes_windows_extended_path_prefixes() {

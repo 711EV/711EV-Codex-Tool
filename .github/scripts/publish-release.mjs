@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import process from "node:process";
+import { updateNotes } from "./release-notes.mjs";
 
 const [assetsArgument, repository, tag] = process.argv.slice(2);
 if (!assetsArgument || !repository || !tag) {
@@ -51,7 +52,8 @@ const releaseHighlightsByVersion = new Map([
 if (tag !== `v${version}`) {
   throw new Error(`tag ${tag} does not match package version ${version}`);
 }
-const releaseHighlights = releaseHighlightsByVersion.get(version) ?? "本版本包含稳定性和兼容性改进。";
+const releaseHighlights = updateNotes(version)?.replaceAll("\n", "  \n")
+  ?? releaseHighlightsByVersion.get(version) ?? "本版本包含稳定性和兼容性改进。";
 
 const labels = new Map([
   [`711EV-Codex-Tool-${version}-Windows-portable.exe`, `Windows 便携版（版本 ${version}，Windows x64）`],

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import { Check, ChevronsUpDown, CircleAlert, CircleCheck, Database, Download, Edit3, ExternalLink, Eye, EyeOff, Folder, ImagePlus, Info, LoaderCircle, Plus, RefreshCw, Rocket, Server, Trash2, TriangleAlert } from "lucide-vue-next";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { Check, ChevronsUpDown, CircleAlert, CircleCheck, Database, Download, Edit3, ExternalLink, Eye, EyeOff, ImagePlus, Info, LoaderCircle, Plus, RefreshCw, Rocket, Server, TriangleAlert } from "lucide-vue-next";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -14,7 +14,7 @@ import { backend } from "./services/backend";
 import { useImageMcp } from "./composables/useImageMcp";
 import { useWorkspaceStore } from "./stores/workspace";
 import { useMessageStore, type MessageTone } from "./stores/messages";
-import type { ApplicationUpdate, ProviderConfigInput, ProviderConfigView, ProviderSessionRecord, ProviderBucket } from "./types";
+import type { ApplicationUpdate, ProviderConfigInput, ProviderBucket } from "./types";
 
 const workspace = useWorkspaceStore();
 const messages = useMessageStore();
@@ -34,24 +34,12 @@ const configDraft = ref<ProviderConfigInput>({ profileId: "", providerId: "", ba
 const configUse711Ev = ref(false);
 const configSaving = ref(false);
 const configKeyVisible = ref(false);
-const cleanupOpen = ref(false);
-const cleanupLoading = ref(false);
-const cleanupProviderId = ref<string | null>(null);
-const cleanupSessions = ref<ProviderSessionRecord[]>([]);
-const cleanupSelected = ref<string[]>([]);
-const forcePrompt = ref(false);
-const pendingOperation = ref<(() => Promise<void>) | null>(null);
-const pendingOperationLabel = ref("当前操作");
-const operationBusy = ref(false);
 const switchPrompt = ref<string | null>(null);
 const switchRestarting = ref(false);
 const updateInfo = ref<ApplicationUpdate | null>(null);
 const updateOpen = ref(false);
 const updateChecking = ref(false);
 const updateInstalling = ref(false);
-const providerConfigs = ref<Record<string, ProviderConfigView | null>>({});
-const providerApiKeys = ref<Record<string, string>>({});
-const providerSizes = ref<Record<string, number>>({});
 const providerRefreshing = ref<Record<string, boolean>>({});
 const providersRefreshing = ref(false);
 const storageRoot = ref<HTMLElement | null>(null);
@@ -68,6 +56,14 @@ let initializationInFlight = false;
 let disposed = false;
 let unlistenTrayUpdate: UnlistenFn | null = null;
 
+watch(() => workspace.activeProfileId, () => {
+  providerRefreshing.value = {};
+  configDialog.value = null;
+  configDraft.value = { profileId: "", providerId: "", baseUrl: "", apiKey: "", template: "other" };
+  configKeyVisible.value = false;
+  switchPrompt.value = null;
+}, { flush: "sync" });
+
 function handleKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape") return;
   if (storageMenuOpen.value) {
@@ -77,14 +73,10 @@ function handleKeydown(event: KeyboardEvent) {
   }
   if (imageMcpPrompt.value) {
     closeImageMcp();
-  } else if (forcePrompt.value) {
-    cancelForcePrompt();
   } else if (switchPrompt.value && !switchRestarting.value) {
     switchPrompt.value = null;
   } else if (updateOpen.value && !updateInstalling.value) {
     updateOpen.value = false;
-  } else if (cleanupOpen.value && !operationBusy.value) {
-    cleanupOpen.value = false;
   } else if (configDialog.value && !configSaving.value) {
     configDialog.value = null;
   } else {
@@ -111,23 +103,24 @@ function notify(content: string, tone: MessageTone = "neutral", options?: { dura
 function isOfficial(providerId: string) { return providerId.toLowerCase() === "openai"; }
 function providerDisplayName(providerId: string) { return isOfficial(providerId) ? "官方账号" : providerId; }
 function authStatusLabel(provider: ProviderBucket) {
-  const config = providerConfigs.value[provider.providerId];
-  if (!config) return "未知";
+  const config = workspace.details.get(provider.providerId)?.config;
+  if (!config || (provider.isCurrent && config.authKind === "unknown")) return "未知";
   if (provider.isCurrent && config.authKind === "oauth") return "已认证";
   if (config.officialAuthSnapshotStatus === "conflict") return "备份异常";
   if (!provider.isCurrent && config.officialAuthSnapshotStatus === "available") return "有备份";
   return "未认证";
 }
-function formatBytes(value: number) {
+function formatBytes(value: number | null | undefined) {
+  if (value == null) return "—";
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 / 1024).toFixed(1)} MB`;
 }
 function providerApiKeyValue(providerId: string) {
-  return providerApiKeys.value[providerId] ?? "未配置";
+  return workspace.details.get(providerId)?.apiKey ?? "未配置";
 }
 function providerBaseUrlValue(providerId: string) {
-  const config = providerConfigs.value[providerId];
+  const config = workspace.details.get(providerId)?.config;
   return config?.configured ? config.baseUrl ?? "未配置" : "未配置";
 }
 async function copyTextValue(label: string, value: string | null | undefined) {
@@ -157,130 +150,64 @@ async function copyTextValue(label: string, value: string | null | undefined) {
     notify(`${label}复制失败：${error instanceof Error ? error.message : String(error)}`, "danger", { key: "provider-copy" });
   }
 }
-function providerTotalSize(providerId: string) {
-  return providerSizes.value[providerId] ?? 0;
-}
-function statusLabel(session: ProviderSessionRecord) {
-  if (session.archived) return "已归档";
-  if (session.sourceKind === "internal" || session.parentThreadId) return "子会话";
-  return "主会话";
-}
-function toggleCleanupSession(session: ProviderSessionRecord) {
-  if (operationBusy.value) return;
-  cleanupSelected.value = cleanupSelected.value.includes(session.threadId)
-    ? cleanupSelected.value.filter((id) => id !== session.threadId)
-    : [...cleanupSelected.value, session.threadId];
-}
-
 async function openExternal(url: string, failureMessage?: string) {
   try {
     if (isTauri()) await openUrl(url); else window.open(url, "_blank", "noopener,noreferrer");
   } catch (error) { notify(failureMessage ?? `无法打开链接：${error instanceof Error ? error.message : String(error)}`, "danger"); }
 }
-async function refreshProviders(showMessage = true, requireSuccess = false) {
-  if (providersRefreshing.value) return;
+async function refreshProviders(manual = true) {
+  if (providersRefreshing.value || workspace.providerConfigSwitching) return;
   providersRefreshing.value = true;
   try {
-    await workspace.refreshProviders();
-    if (requireSuccess && workspace.error) throw new Error(workspace.error);
-    const profileId = workspace.activeProfileId;
-    if (profileId) {
-      const entries = await Promise.all(workspace.providerBuckets.map(async (provider) => {
-        try {
-          const [config, snapshot] = await Promise.all([
-            backend.providerConfigRead(profileId, provider.providerId),
-            backend.providerWorkspace(profileId, provider.providerId),
-          ]);
-          const apiKey = !isOfficial(provider.providerId) && config.configured && config.apiKeyMasked
-            ? await backend.providerConfigRevealKey(profileId, provider.providerId).catch(() => null)
-            : null;
-          return [provider.providerId, { config, apiKey, size: snapshot.providerSessions.reduce((sum, session) => sum + session.sizeBytes, 0) }] as const;
-        } catch (error) {
-          if (requireSuccess) throw error;
-          return [provider.providerId, { config: null, apiKey: null, size: 0 }] as const;
-        }
-      }));
-      providerConfigs.value = Object.fromEntries(entries.map(([id, value]) => [id, value.config]));
-      providerSizes.value = Object.fromEntries(entries.map(([id, value]) => [id, value.size]));
-      providerApiKeys.value = Object.fromEntries(entries.flatMap(([id, value]) => value.apiKey ? [[id, value.apiKey]] : []));
-    } else {
-      providerConfigs.value = {};
-      providerSizes.value = {};
-      providerApiKeys.value = {};
-    }
-    await refreshImageMcp();
-    if (showMessage && !workspace.error) notify("供应商列表已刷新", "success");
+    // A user-initiated full refresh also brings repaired homes back into the selector.
+    if (manual && !await workspace.discover()) return;
+    if (!await workspace.refreshProviders()) return;
+    void refreshImageMcp();
+    if (manual) notify("供应商列表已刷新", "success");
+  } catch (error) {
+    workspace.error = error instanceof Error ? error.message : String(error);
   } finally {
     providersRefreshing.value = false;
   }
 }
+
 async function refreshProvider(provider: ProviderBucket) {
-  const providerId = provider.providerId;
-  if (providerRefreshing.value[providerId]) return;
-  const profileId = provider.profileId || workspace.activeProfileId;
-  if (!profileId) {
-    notify("未选择配置目录", "warning");
-    return;
-  }
-  providerRefreshing.value = { ...providerRefreshing.value, [providerId]: true };
+  const { providerId, profileId } = provider;
+  if (providerRefreshing.value[providerId] || workspace.activeProfileId !== profileId) return;
+  providerRefreshing.value[providerId] = true;
   try {
-    const [config, snapshot] = await Promise.all([
-      backend.providerConfigRead(profileId, providerId),
-      backend.providerWorkspace(profileId, providerId),
-    ]);
-    if (workspace.activeProfileId !== profileId) return;
-    const currentId = snapshot.providerBuckets.find((item) => item.isCurrent)?.providerId ?? null;
-    if (currentId !== workspace.currentProviderId) {
-      // A different provider was applied outside the tool. Refresh both affected cards together.
-      await refreshProviders(false, true);
-      notify("供应商列表已刷新", "success");
-      return;
-    }
-    const apiKey = !isOfficial(providerId) && config.configured && config.apiKeyMasked
-      ? await backend.providerConfigRevealKey(profileId, providerId).catch(() => null)
-      : null;
-    if (workspace.activeProfileId !== profileId) return;
-    const freshBucket = snapshot.providerBuckets.find((item) => item.providerId === providerId);
-    const bucketIndex = workspace.providerBuckets.findIndex((item) => item.providerId === providerId);
-    if (freshBucket && bucketIndex >= 0) {
-      workspace.providerBuckets[bucketIndex] = { ...workspace.providerBuckets[bucketIndex], ...freshBucket };
-    }
-    providerConfigs.value[providerId] = config;
-    const nextApiKeys = { ...providerApiKeys.value };
-    if (apiKey) nextApiKeys[providerId] = apiKey;
-    else delete nextApiKeys[providerId];
-    providerApiKeys.value = nextApiKeys;
-    providerSizes.value = {
-      ...providerSizes.value,
-      [providerId]: snapshot.providerSessions.reduce((sum, session) => sum + session.sizeBytes, 0),
-    };
-    if (freshBucket?.isCurrent) await refreshImageMcp();
-    notify(`${providerDisplayName(providerId)} 信息已刷新`, "success");
-  } catch (error) {
-    notify(error instanceof Error ? error.message : String(error), "danger");
+    if (!await workspace.refreshProviders(providerId)) return;
+    if (workspace.currentProviderId === providerId) void refreshImageMcp();
   } finally {
-    const next = { ...providerRefreshing.value };
-    delete next[providerId];
-    providerRefreshing.value = next;
+    if (workspace.activeProfileId === profileId) delete providerRefreshing.value[providerId];
   }
 }
+
 function providerUseState(provider: ProviderBucket) {
-  if (provider.configured === false) return "unconfigured";
+  const id = provider.providerId;
+  if (workspace.failures.has(id)) return "failed";
+  const config = workspace.details.get(id)?.config;
+  if (!config) return "loading";
+  if (!provider.configured) return "unconfigured";
+  if (!config.canSwitch) return "blocked";
   if (!provider.isCurrent) return "available";
-  const config = providerConfigs.value[provider.providerId];
-  const needsLogin = isOfficial(provider.providerId) && config && config.authKind !== "oauth";
-  return needsLogin || config?.hasPendingChanges ? "available" : "current";
+  const needsLogin = isOfficial(id) && config.authKind !== "oauth";
+  return needsLogin || config.hasPendingChanges ? "available" : "current";
 }
 function providerUseLabel(provider: ProviderBucket) {
   const state = providerUseState(provider);
+  if (state === "failed") return "读取失败";
+  if (state === "loading") return "加载中";
+  if (state === "blocked") return "暂不可用";
   if (state === "unconfigured") return "暂无配置";
   if (state === "current") return "正在使用";
   if (!provider.isCurrent) return "立即使用";
   return isOfficial(provider.providerId) ? "重新应用" : "应用更改";
 }
 async function selectProfile(profileId: string) {
-  await workspace.selectProfile(profileId);
-  await refreshProviders(false);
+  if (workspace.providerConfigSwitching || !workspace.profiles.some((profile) => profile.id === profileId)) return;
+  workspace.activeProfileId = profileId;
+  await workspace.refreshProviders();
 }
 async function openConfig(mode: "add" | "edit", provider?: ProviderBucket) {
   if (imageMcpBusy.value) return;
@@ -288,11 +215,10 @@ async function openConfig(mode: "add" | "edit", provider?: ProviderBucket) {
   if (provider && !workspace.profiles.some((profile) => profile.id === provider.profileId)) { notify("未选择配置目录", "warning"); return; }
   if (mode === "edit" && (!provider || isOfficial(provider.providerId))) { notify("官方供应商不支持修改", "warning"); return; }
   if (mode === "edit" && provider) {
-    const config = await backend.providerConfigRead(provider.profileId, provider.providerId);
-    configDraft.value = { profileId: config.profileId, providerId: config.providerId, baseUrl: config.baseUrl ?? "", apiKey: "", template: config.providerId === "711EV" ? "711ev" : "other" };
-    if (config.managedByTool && config.apiKeyMasked) {
-      try { configDraft.value.apiKey = await backend.providerConfigRevealKey(config.profileId, config.providerId); } catch { /* key stays empty */ }
-    }
+    const detail = workspace.details.get(provider.providerId);
+    if (provider.profileId !== workspace.activeProfileId || !detail) return;
+    const { config, apiKey } = detail;
+    configDraft.value = { profileId: config.profileId, providerId: config.providerId, baseUrl: config.baseUrl ?? "", apiKey: apiKey ?? "", template: config.providerId === "711EV" ? "711ev" : "other" };
     configUse711Ev.value = config.providerId === "711EV";
   } else {
     configDraft.value = { profileId: workspace.activeProfileId ?? "", providerId: "", baseUrl: "", apiKey: "", template: "other" };
@@ -319,32 +245,26 @@ async function saveConfig() {
   if (workspaceBlocked.value || !workspace.profiles.some((profile) => profile.id === configDraft.value.profileId)) { notify("未选择配置目录", "warning"); return; }
   if (!configDraft.value.providerId.trim()) { notify("请填写供应商名称", "warning"); return; }
   configSaving.value = true;
+  const draft = configDraft.value;
   try {
-    await workspace.saveProviderConfig({ ...configDraft.value, providerId: configDraft.value.providerId.trim(), template: configUse711Ev.value ? "711ev" : "other" });
+    await workspace.saveProviderConfig({ ...draft, providerId: draft.providerId.trim(), template: configUse711Ev.value ? "711ev" : "other" });
+    if (draft !== configDraft.value) return;
     configDialog.value = null;
     configUse711Ev.value = false;
     await refreshProviders(false);
     notify("供应商配置已保存", "success");
-  } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-  finally { configSaving.value = false; }
+  } catch (error) {
+    if (draft === configDraft.value) notify(error instanceof Error ? error.message : String(error), "danger");
+  } finally { configSaving.value = false; }
 }
 async function useProvider(provider: ProviderBucket) {
   if (imageMcpBusy.value) return;
   if (providerUseState(provider) !== "available" || workspace.providerConfigSwitching) return;
   try {
-    await workspace.selectProvider(provider.providerId);
     if (workspace.activeProfileId !== provider.profileId) return;
-    await workspace.switchProvider(provider.providerId);
+    const result = await workspace.switchProvider(provider.providerId);
     if (workspace.activeProfileId !== provider.profileId) return;
-    const config = workspace.providerConfig;
-    if (config?.profileId === provider.profileId && config.providerId === provider.providerId) {
-      providerConfigs.value[provider.providerId] = config;
-      // Switching to a relay can capture a new official login for this directory.
-      const official = providerConfigs.value.openai;
-      if (official && !isOfficial(provider.providerId)) {
-        official.officialAuthSnapshotStatus = config.officialAuthSnapshotStatus;
-      }
-    }
+    if (result.warning) notify(result.warning, "warning", { key: "provider-switch-warning" });
     switchPrompt.value = provider.providerId;
   } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
 }
@@ -358,103 +278,6 @@ async function restartAfterSwitch() {
   } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
   finally { switchRestarting.value = false; }
 }
-async function openCleanup(provider: ProviderBucket) {
-  if (imageMcpBusy.value) return;
-  cleanupProviderId.value = provider.providerId;
-  cleanupSelected.value = [];
-  cleanupSessions.value = [];
-  cleanupLoading.value = true;
-  cleanupOpen.value = true;
-  try {
-    cleanupSessions.value = (await backend.providerWorkspace(provider.profileId, provider.providerId)).providerSessions
-      .filter((session) => statusLabel(session) === "已归档" || statusLabel(session) === "子会话");
-  } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-  finally { cleanupLoading.value = false; }
-}
-function closeCleanup() { if (!operationBusy.value) cleanupOpen.value = false; }
-function requestCloseAndRun(label: string, operation: () => Promise<void>) {
-  pendingOperationLabel.value = label;
-  pendingOperation.value = operation;
-  forcePrompt.value = true;
-}
-function cancelForcePrompt() { if (!operationBusy.value) { forcePrompt.value = false; pendingOperation.value = null; } }
-async function confirmForceClose() {
-  if (!pendingOperation.value || operationBusy.value) return;
-  operationBusy.value = true;
-  try { forcePrompt.value = false; await pendingOperation.value(); }
-  catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-  finally { operationBusy.value = false; pendingOperation.value = null; }
-}
-async function deleteSelectedCleanup() {
-  const providerId = cleanupProviderId.value;
-  const selectedIds = [...cleanupSelected.value];
-  if (!providerId || !selectedIds.length) {
-    notify("请至少选择一条要删除的会话", "warning");
-    return;
-  }
-  const selectedSessions = cleanupSessions.value.filter((session) => selectedIds.includes(session.threadId));
-  const childIds = selectedSessions.filter((session) => statusLabel(session) === "子会话").map((session) => session.threadId);
-  const archivedIds = selectedSessions.filter((session) => statusLabel(session) === "已归档").map((session) => session.threadId);
-  const availableIds = new Set<string>();
-  if (workspace.activeProfileId && childIds.length) {
-    const preview = await backend.invalidChildCleanupPreview(workspace.activeProfileId, providerId);
-    preview.items.forEach((item) => availableIds.add(item.threadId));
-  }
-  if (workspace.activeProfileId && archivedIds.length) {
-    const preview = await backend.archiveCleanupPreview(workspace.activeProfileId, providerId);
-    preview.items.forEach((item) => availableIds.add(item.threadId));
-  }
-  const validSelectedIds = selectedIds.filter((id) => availableIds.has(id));
-  if (validSelectedIds.length !== selectedIds.length) {
-    cleanupSelected.value = validSelectedIds;
-    notify("部分会话已发生变化，请刷新后重试", "warning");
-    return;
-  }
-  requestCloseAndRun("删除选中会话", async () => {
-    let deletedCount = 0;
-    if (childIds.length) {
-      const result = await workspace.cleanupInvalidChildSessions(providerId, childIds, true);
-      deletedCount += result.deleted.length;
-    }
-    if (archivedIds.length) {
-      const result = await workspace.cleanupArchivedSessions(providerId, archivedIds, true);
-      deletedCount += result.deleted.length;
-    }
-    notify(`会话清理完成：已删除 ${deletedCount} 条`, "success");
-    cleanupSelected.value = [];
-    const provider = workspace.providerBuckets.find((item) => item.providerId === providerId);
-    if (provider) await openCleanup(provider);
-  });
-}
-async function cleanChildren() {
-  const providerId = cleanupProviderId.value;
-  if (!providerId || !workspace.activeProfileId) return;
-  try {
-    const preview = await backend.invalidChildCleanupPreview(workspace.activeProfileId, providerId);
-    if (!preview.totalCount) { notify("当前供应商没有可清理的子会话"); return; }
-    requestCloseAndRun("清理子会话", async () => {
-      const result = await workspace.cleanupInvalidChildSessions(providerId, preview.items.map((item) => item.threadId), true);
-      notify(`子会话清理完成：已删除 ${result.deleted.length} 条`, "success");
-      const provider = workspace.providerBuckets.find((item) => item.providerId === providerId);
-      if (provider) await openCleanup(provider);
-    });
-  } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-}
-async function cleanArchived() {
-  const providerId = cleanupProviderId.value;
-  if (!providerId || !workspace.activeProfileId) return;
-  try {
-    const preview = await backend.archiveCleanupPreview(workspace.activeProfileId, providerId);
-    if (!preview.totalCount) { notify("当前供应商没有可清理的归档会话"); return; }
-    requestCloseAndRun("清理归档", async () => {
-      const result = await workspace.cleanupArchivedSessions(providerId, preview.items.map((item) => item.threadId), true);
-      notify(`归档清理完成：已删除 ${result.deleted.length} 条`, "success");
-      const provider = workspace.providerBuckets.find((item) => item.providerId === providerId);
-      if (provider) await openCleanup(provider);
-    });
-  } catch (error) { notify(error instanceof Error ? error.message : String(error), "danger"); }
-}
-
 const updateTooltip = computed(() => updateInfo.value ? `当前版本 v${appVersion}，发现新版本 v${updateInfo.value.version}` : `当前版本 v${appVersion}，点击检查更新`);
 async function checkUpdate() {
   if (updateChecking.value || updateInstalling.value) return;
@@ -476,16 +299,24 @@ async function initializeWorkspace() {
   initializationError.value = null;
   storageMenuOpen.value = false;
   try {
-    await workspace.initialize();
+    await workspace.discover();
     if (disposed) return;
     if (!workspace.activeProfile) {
       initializationState.value = "missing";
       return;
     }
-    // Keep the gate until the discovered directory and all provider details
-    // are ready. Ordinary refresh errors must not change this entry state.
-    await refreshProviders(false, true);
-    if (!disposed) initializationState.value = "ready";
+    // A broken directory must not hide the selector for the remaining ones.
+    const candidates = [workspace.activeProfile, ...workspace.profiles.filter((p) => p.id !== workspace.activeProfileId)];
+    for (const profile of candidates) {
+      workspace.activeProfileId = profile.id;
+      const loaded = await workspace.refreshProviders();
+      if (disposed) return;
+      if (loaded) {
+        initializationState.value = "ready";
+        return;
+      }
+    }
+    throw new Error(workspace.error ?? "没有可用的配置目录");
   } catch (error) {
     if (disposed) return;
     initializationError.value = error instanceof Error ? error.message : String(error);
@@ -506,7 +337,7 @@ onMounted(() => {
   }
   void initializeWorkspace();
 });
-onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerdown", closeStorageMenuFromOutside); unlistenTrayUpdate?.(); messages.dispose(); });
+onUnmounted(() => { disposed = true; workspace.clearCards(); window.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerdown", closeStorageMenuFromOutside); unlistenTrayUpdate?.(); messages.dispose(); });
 </script>
 
 <template>
@@ -515,13 +346,13 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
     <main class="app-content" :aria-busy="initializingApp ? 'true' : 'false'">
       <template v-if="!workspaceBlocked">
         <section ref="storageRoot" class="storage-bar">
-          <button type="button" class="storage-select" data-testid="storage-location-switch" :disabled="!hasMultipleStorageLocations || imageMcpBusy" :aria-expanded="storageMenuOpen && hasMultipleStorageLocations" aria-haspopup="menu" @click="toggleStorageMenu">
+          <button type="button" class="storage-select" data-testid="storage-location-switch" :disabled="!hasMultipleStorageLocations || imageMcpBusy || workspace.providerConfigSwitching" :aria-expanded="storageMenuOpen && hasMultipleStorageLocations" aria-haspopup="menu" @click="toggleStorageMenu">
             <Database :size="15" aria-hidden="true" />
             <span class="storage-label">{{ workspace.activeProfile?.discoveryState === "pending" ? "待创建" : "配置目录" }}</span>
             <span class="storage-select-path">{{ workspace.activeProfile?.codexHome ?? "未发现存储位置" }}</span>
             <ChevronsUpDown :size="14" aria-hidden="true" />
           </button>
-          <button type="button" class="icon-button storage-refresh" data-testid="rediscover-providers" aria-label="刷新当前配置目录" :disabled="providersRefreshing" @click="refreshProviders()"><RefreshCw :size="16" :class="{ spinning: providersRefreshing }" /></button>
+          <button type="button" class="icon-button storage-refresh" data-testid="rediscover-providers" aria-label="刷新当前配置目录" :disabled="providersRefreshing || workspace.providerConfigSwitching" @click="refreshProviders()"><RefreshCw :size="16" :class="{ spinning: providersRefreshing }" /></button>
           <div v-if="storageMenuOpen && hasMultipleStorageLocations" class="storage-location-menu" role="menu">
             <button v-for="profile in workspace.profiles" :key="profile.id" type="button" class="storage-location-option" :class="{ active: profile.id === workspace.activeProfileId }" role="menuitemradio" :aria-checked="profile.id === workspace.activeProfileId" @click="selectStorageLocation(profile.id)">
               <Database :size="15" aria-hidden="true" />
@@ -532,25 +363,34 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
         </section>
         <div v-if="workspace.error" class="inline-error"><CircleAlert :size="16" />{{ workspace.error }}</div>
         <section class="provider-cards" aria-label="供应商列表">
-          <article v-for="provider in workspace.providerBuckets" :key="provider.providerId" class="provider-card" :class="{ 'provider-card--current': provider.isCurrent }">
+          <article v-for="provider in workspace.providerBuckets" :key="JSON.stringify([provider.profileId, provider.providerId])" class="provider-card" :class="{ 'provider-card--current': provider.isCurrent }">
             <header class="provider-card-header"><div class="provider-card-name"><OpenAILogo v-if="isOfficial(provider.providerId)" :size="20" /><Server v-else :size="19" /><strong>{{ providerDisplayName(provider.providerId) }}</strong></div><button type="button" class="provider-use-button" :class="`provider-use-button--${providerUseState(provider)}`" :disabled="providerUseState(provider) !== 'available' || workspace.providerConfigSwitching" @click="useProvider(provider)">{{ providerUseLabel(provider) }}</button></header>
             <div class="provider-card-info">
               <div class="provider-card-meta">
-                <div v-if="isOfficial(provider.providerId)" class="provider-stat"><span>认证状态</span><strong>{{ authStatusLabel(provider) }}</strong></div>
+                <div v-if="workspace.failures.has(provider.providerId)" class="provider-stat provider-read-error">
+                  <span>读取失败</span><strong>{{ workspace.failures.get(provider.providerId) }}</strong>
+                </div>
+                <div v-else-if="!workspace.details.has(provider.providerId)" class="provider-stat"><span>加载中</span></div>
+                <div v-else-if="isOfficial(provider.providerId)" class="provider-stat"><span>认证状态</span><strong>{{ authStatusLabel(provider) }}</strong></div>
                 <template v-else><div class="provider-stat provider-stat--copyable"><span>API 地址</span><AppTooltip class="provider-copy-tooltip" :content="providerBaseUrlValue(provider.providerId)"><button type="button" class="provider-copy-value" :disabled="providerBaseUrlValue(provider.providerId) === '未配置'" aria-label="复制 API 地址" @click="copyTextValue('API 地址', providerBaseUrlValue(provider.providerId))"><strong>{{ providerBaseUrlValue(provider.providerId) }}</strong></button></AppTooltip></div><div class="provider-stat provider-stat--copyable"><span>API 密钥</span><AppTooltip class="provider-copy-tooltip" :content="providerApiKeyValue(provider.providerId)"><button type="button" class="provider-copy-value" :disabled="providerApiKeyValue(provider.providerId) === '未配置'" aria-label="复制 API 密钥" @click="copyTextValue('API 密钥', providerApiKeyValue(provider.providerId))"><strong>{{ providerApiKeyValue(provider.providerId) }}</strong></button></AppTooltip></div></template>
               </div>
+              <div v-if="workspace.details.get(provider.providerId)?.config.switchBlockedReason" class="provider-warning">
+                {{ workspace.details.get(provider.providerId)?.config.switchBlockedReason }}
+              </div>
               <div class="provider-card-stats" aria-label="会话统计">
-                <div class="provider-stat"><span>主会话</span><strong>{{ provider.activeRootThreadCount }}</strong></div><div class="provider-stat"><span>归档会话</span><strong>{{ provider.archivedThreadCount }}</strong></div><div class="provider-stat"><span>子会话</span><strong>{{ provider.internalThreadCount }}</strong></div><div class="provider-stat"><span>总会话大小</span><strong>{{ formatBytes(providerTotalSize(provider.providerId)) }}</strong></div>
+                <div class="provider-stat"><span>主会话</span><strong>{{ workspace.counts.get(provider.providerId)?.activeRootThreadCount ?? "—" }}</strong></div>
+                <div class="provider-stat"><span>归档会话</span><strong>{{ workspace.counts.get(provider.providerId)?.archivedThreadCount ?? "—" }}</strong></div>
+                <div class="provider-stat"><span>子会话</span><strong>{{ workspace.counts.get(provider.providerId)?.internalThreadCount ?? "—" }}</strong></div>
+                <div class="provider-stat"><span>总会话大小</span><strong>{{ formatBytes(workspace.counts.get(provider.providerId)?.totalBytes) }}</strong></div>
               </div>
             </div>
-            <footer class="provider-card-actions" :class="{ 'provider-card-actions--four': provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--two': !provider.isCurrent && !isOfficial(provider.providerId), 'provider-card-actions--one': isOfficial(provider.providerId) }">
-              <button v-if="!isOfficial(provider.providerId)" type="button" class="card-action-button" :aria-label="provider.configured === false ? '添加供应商配置' : '修改供应商配置'" @click="openConfig('edit', provider)"><Plus v-if="provider.configured === false" :size="14" /><Edit3 v-else :size="14" />{{ provider.configured === false ? '添加配置' : '修改配置' }}</button>
+            <footer class="provider-card-actions">
+              <button v-if="!isOfficial(provider.providerId)" type="button" class="card-action-button" :disabled="!workspace.details.has(provider.providerId)" :aria-label="provider.configured === false ? '添加供应商配置' : '修改供应商配置'" @click="openConfig('edit', provider)"><Plus v-if="provider.configured === false" :size="14" /><Edit3 v-else :size="14" />{{ provider.configured === false ? '添加配置' : '修改配置' }}</button>
               <a v-if="provider.isCurrent" class="card-action-button" aria-label="会话恢复"
                 :href="restoreChatsUrl" target="_blank" rel="noopener noreferrer"
                 @click.prevent="openExternal(restoreChatsUrl, '恢复会话教程打开失败，请重试')">
                 <ExternalLink :size="14" aria-hidden="true" />会话恢复
               </a>
-              <button v-if="workspace.activeProfile?.discoveryState !== 'pending'" type="button" class="card-action-button" aria-label="清理当前配置目录下的会话" @click="openCleanup(provider)"><Trash2 :size="14" />会话清理</button>
               <button type="button" class="card-action-button" aria-label="刷新当前供应商信息" :disabled="providerRefreshing[provider.providerId]" @click="refreshProvider(provider)"><RefreshCw :size="14" :class="{ spinning: providerRefreshing[provider.providerId] }" />刷新</button>
             </footer>
           </article>
@@ -559,7 +399,7 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
       </template>
       <WorkspaceGate v-else :state="gateState" :error="initializationError" @retry="initializeWorkspace" @download="openExternal(clientDownloadUrl)" />
     </main>
-    <footer class="app-footer"><AppTooltip content="生图功能仅支持711EV使用" placement="top-start" :disabled="!imageMcpBlockedByProvider || workspaceBlocked"><button type="button" data-testid="image-mcp" :class="{ 'image-mcp-ready': imageMcpStatus === 'ready', 'image-mcp-repair': imageMcpStatus === 'repair' }" :aria-label="imageMcpLabel" :disabled="!imageMcpEligible || !workspace.activeProfileId || workspaceBlocked || imageMcpBusy || imageMcpChecking || operationBusy || configSaving || switchRestarting || workspace.providerConfigSwitching" @click="prepareImageMcp"><LoaderCircle v-if="imageMcpBusy" :size="14" class="spinning" /><ImagePlus v-else :size="14" />{{ imageMcpLabel }}</button></AppTooltip><button type="button" aria-label="打开推荐梯子" @click="openExternal('https://www.tntv2.net/auth/register?code=oow59s')"><Rocket :size="14" />推荐梯子</button><button type="button" aria-label="打开 711EV 中转站" @click="openExternal('https://ai.711ev.com/')"><Server :size="14" />中转站</button><AppTooltip :content="updateTooltip" placement="top-end"><button type="button" :disabled="updateChecking || updateInstalling" data-testid="check-application-update" @click="checkUpdate"><LoaderCircle v-if="updateChecking" :size="14" class="spinning" /><RefreshCw v-else :size="14" />检查更新</button></AppTooltip></footer>
+    <footer class="app-footer"><AppTooltip content="生图功能仅支持711EV使用" placement="top-start" :disabled="!imageMcpBlockedByProvider || workspaceBlocked"><button type="button" data-testid="image-mcp" :class="{ 'image-mcp-ready': imageMcpStatus === 'ready', 'image-mcp-repair': imageMcpStatus === 'repair' }" :aria-label="imageMcpLabel" :disabled="!imageMcpEligible || !workspace.activeProfileId || workspaceBlocked || imageMcpBusy || imageMcpChecking || configSaving || switchRestarting || workspace.providerConfigSwitching" @click="prepareImageMcp"><LoaderCircle v-if="imageMcpBusy" :size="14" class="spinning" /><ImagePlus v-else :size="14" />{{ imageMcpLabel }}</button></AppTooltip><button type="button" aria-label="打开推荐梯子" @click="openExternal('https://www.tntv2.net/auth/register?code=oow59s')"><Rocket :size="14" />推荐梯子</button><button type="button" aria-label="打开 711EV 中转站" @click="openExternal('https://ai.711ev.com/')"><Server :size="14" />中转站</button><AppTooltip :content="updateTooltip" placement="top-end"><button type="button" :disabled="updateChecking || updateInstalling" data-testid="check-application-update" @click="checkUpdate"><LoaderCircle v-if="updateChecking" :size="14" class="spinning" /><RefreshCw v-else :size="14" />检查更新</button></AppTooltip></footer>
 
     <ModalDialog v-if="configDialog && !workspaceBlocked" :title="configDialog === 'add' ? '添加配置' : '修改配置'"
       modal-class="provider-config-modal" :close-disabled="configSaving" @close="closeConfig">
@@ -594,8 +434,6 @@ onUnmounted(() => { disposed = true; window.removeEventListener("keydown", handl
         </div>
       </template>
     </ModalDialog>
-    <ModalDialog v-if="cleanupOpen && !workspaceBlocked" title="会话清理" modal-class="cleanup-modal" :close-disabled="operationBusy" @close="closeCleanup"><div v-if="cleanupLoading" class="empty-state"><LoaderCircle :size="22" class="spinning" />正在读取会话</div><div v-else class="cleanup-list"><section class="cleanup-group"><h3><span class="cleanup-group-heading"><span>{{ providerDisplayName(cleanupProviderId ?? '') }}</span><small>{{ cleanupSessions.length }} 条</small></span></h3><label v-for="session in cleanupSessions" :key="session.threadId" class="cleanup-row"><input type="checkbox" :checked="cleanupSelected.includes(session.threadId)" :disabled="operationBusy" @change="toggleCleanupSession(session)" /><span class="cleanup-title"><AppTooltip class="cleanup-value-tooltip" :content="session.title"><strong>{{ session.title }}</strong></AppTooltip><AppTooltip class="cleanup-value-tooltip" :content="session.cwd ?? session.threadId"><small><Folder :size="12" />{{ session.cwd ?? session.threadId }}</small></AppTooltip></span><span class="action-badge" :title="statusLabel(session)">{{ statusLabel(session) }}</span><span class="cleanup-size" :title="formatBytes(session.sizeBytes)">{{ formatBytes(session.sizeBytes) }}</span></label></section></div><template #actions><div class="modal-actions cleanup-actions"><button class="secondary-button" :disabled="operationBusy" @click="closeCleanup">取消</button><span class="spacer" /><button class="primary-button" :disabled="!cleanupSelected.length || operationBusy" @click="deleteSelectedCleanup"><Trash2 :size="15" />删除选中</button></div></template></ModalDialog>
-    <ModalDialog v-if="forcePrompt && !workspaceBlocked" :title="`关闭 ChatGPT 后继续${pendingOperationLabel}`" modal-class="force-close-modal" backdrop-class="high-priority" :close-disabled="operationBusy" @close="cancelForcePrompt"><div class="force-close-warning"><TriangleAlert :size="18" /><span>执行{{ pendingOperationLabel }}前需要关闭 ChatGPT 客户端，请先保存未完成的工作。点击“立即关闭”后，工具会关闭客户端并继续当前操作。</span></div><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="operationBusy" @click="cancelForcePrompt">取消</button><span class="spacer" /><button class="primary-button" :disabled="operationBusy" @click="confirmForceClose"><LoaderCircle v-if="operationBusy" :size="15" class="spinning" /><span>{{ operationBusy ? '处理中…' : '立即关闭' }}</span></button></div></template></ModalDialog>
     <ModalDialog v-if="switchPrompt && !workspaceBlocked" title="是否重启 ChatGPT？" :close-disabled="switchRestarting" @close="switchPrompt = null"><p>配置已写入当前 CODEX_HOME。重启 ChatGPT 后，新供应商配置才会生效。</p><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="switchRestarting" @click="switchPrompt = null">暂不重启</button><span class="spacer" /><button class="primary-button" :disabled="switchRestarting" @click="restartAfterSwitch"><LoaderCircle v-if="switchRestarting" :size="15" class="spinning" /><RefreshCw v-else :size="15" />立即重启</button></div></template></ModalDialog>
     <ModalDialog v-if="updateOpen && updateInfo" :title="`发现新版本 ${updateInfo.version}`" :close-disabled="updateInstalling" @close="updateOpen = false"><p>{{ updateInfo.body || '发现新版本，建议立即更新。' }}</p><template #actions><div class="modal-actions"><button class="secondary-button" @click="updateOpen = false">稍后</button><span class="spacer" /><button class="primary-button" :disabled="updateInstalling" @click="installUpdate">{{ updateInstalling ? '正在更新…' : '立即更新' }}</button></div></template></ModalDialog>
     <ModalDialog v-if="imageMcpPrompt && !workspaceBlocked" :title="imageMcpPrompt.mode === 'repair' ? '修复生图' : '生图配置完成'" :close-disabled="imageMcpBusy" @close="closeImageMcp"><p>{{ imageMcpPrompt.mode === 'repair' ? '修复生图会关闭 ChatGPT 客户端。请先保存未完成的工作，修复完成后将重新启动。' : '重启 ChatGPT 后生图功能才能生效。' }}</p><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="imageMcpBusy" @click="closeImageMcp">取消</button><span class="spacer" /><button class="primary-button" :disabled="imageMcpBusy" @click="confirmImageMcp"><LoaderCircle v-if="imageMcpBusy" :size="15" class="spinning" /><span>{{ imageMcpBusy ? '处理中…' : imageMcpPrompt.mode === 'repair' ? '重启并修复' : '立即重启' }}</span></button></div></template></ModalDialog>

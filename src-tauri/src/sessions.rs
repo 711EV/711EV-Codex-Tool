@@ -1,712 +1,601 @@
+//! Read-only, per-home rollout statistics. The cache never contains chat text.
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
+use serde::Serialize;
+use serde_json::Value;
 
-use crate::error::{AppError, AppResult};
-use crate::models::{Profile, SessionLocation, SessionRecord, ThreadSourceKind};
+use crate::discovery::{check_profile_root, is_link_or_reparse};
+use crate::models::{Profile, ProviderWorkspaceSnapshot};
+use crate::profiles::provider_id;
 
-const SESSION_INDEX: &str = "session_index.jsonl";
-const SESSION_DIRS: [(&str, bool); 2] = [("sessions", false), ("archived_sessions", true)];
+const ROOTS: [&str; 2] = ["sessions", "archived_sessions"];
 
-#[derive(Debug, Clone)]
-pub struct ThreadSnapshot {
-    pub thread_id: String,
-    pub title: String,
-    pub cwd: Option<String>,
-    pub provider_id: Option<String>,
-    pub updated_at: Option<String>,
-    pub archived: bool,
-    pub size_bytes: u64,
-    pub content_sha256: String,
-    pub raw_sha256: String,
-    pub source_kind: ThreadSourceKind,
-    pub agent_nickname: Option<String>,
-    pub parent_thread_id: Option<String>,
-    pub rollout_path: PathBuf,
-    pub normalized_lines: Vec<String>,
-    pub session_index_entry: Value,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    providers: HashMap<String, Counts>,
+    warning: Option<String>,
 }
 
-impl ThreadSnapshot {
-    pub fn to_record(&self, profile: &Profile) -> SessionRecord {
-        SessionRecord {
-            thread_id: self.thread_id.clone(),
-            title: self.title.clone(),
-            cwd: self.cwd.clone(),
-            provider_id: self.provider_id.clone(),
-            updated_at: self.updated_at.clone(),
-            archived: self.archived,
-            size_bytes: self.size_bytes,
-            sha256: self.content_sha256.clone(),
-            locations: vec![SessionLocation {
-                profile_id: profile.id.clone(),
-                profile_name: profile.name.clone(),
-                provider_id: profile.provider_id.clone(),
-            }],
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    active_root_thread_count: Option<usize>,
+    archived_thread_count: Option<usize>,
+    internal_thread_count: Option<usize>,
+    total_bytes: Option<u64>,
+}
+
+impl Counts {
+    fn empty() -> Self {
+        Self {
+            active_root_thread_count: Some(0),
+            archived_thread_count: Some(0),
+            internal_thread_count: Some(0),
+            total_bytes: Some(0),
+        }
+    }
+
+    fn invalidate(&mut self, archived: bool, interactive: Option<bool>) {
+        self.total_bytes = None;
+        if archived {
+            self.archived_thread_count = None;
+        } else {
+            if interactive != Some(false) {
+                self.active_root_thread_count = None;
+            }
+            if interactive != Some(true) {
+                self.internal_thread_count = None;
+            }
+        }
+    }
+
+    fn count(&mut self, record: &Record) {
+        let count = if record.archived {
+            &mut self.archived_thread_count
+        } else if record.interactive {
+            &mut self.active_root_thread_count
+        } else {
+            &mut self.internal_thread_count
+        };
+        if let Some(n) = count {
+            *n += 1;
+        }
+        if let Some(bytes) = &mut self.total_bytes {
+            *bytes += record.bytes;
         }
     }
 }
 
-pub fn scan_profile(profile: &Profile) -> AppResult<Vec<ThreadSnapshot>> {
-    let home = profile.home_path();
-    if !home.is_dir() {
-        return Err(AppError::InvalidPath(format!(
-            "CODEX_HOME does not exist or is not a directory: {}",
-            home.display()
-        )));
-    }
-    let index = read_session_index(&home)?;
-    let mut snapshots = Vec::new();
-
-    for (directory, archived) in SESSION_DIRS {
-        let root = home.join(directory);
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(&root).follow_links(false) {
-            let entry = entry.map_err(|error| AppError::Message(error.to_string()))?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
-                continue;
-            }
-            match read_snapshot(&home, entry.path(), archived, &index) {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => eprintln!(
-                    "skipping invalid rollout {}: {error}",
-                    entry.path().display()
-                ),
-            }
-        }
-    }
-    snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let mut seen = std::collections::HashSet::new();
-    snapshots.retain(|snapshot| seen.insert(snapshot.thread_id.clone()));
-    Ok(snapshots)
+#[derive(Clone)]
+struct Record {
+    id: String,
+    provider: String,
+    interactive: bool,
+    archived: bool,
+    modified: SystemTime,
+    bytes: u64,
 }
 
 #[derive(Default)]
 pub struct IncrementalSessionCache {
-    entries: HashMap<PathBuf, CachedThreadSnapshot>,
+    records: HashMap<PathBuf, Record>,
+    seen: [bool; 2],
 }
 
-#[derive(Clone)]
-struct CachedThreadSnapshot {
-    size_bytes: u64,
-    modified_nanos: u128,
-    archived: bool,
-    snapshot: ThreadSnapshot,
+#[derive(Default)]
+struct Incomplete {
+    provider: Option<String>,
+    interactive: Option<bool>,
 }
 
-pub fn scan_profile_incremental(
+impl SessionStats {
+    fn incomplete(&mut self, archived: bool, scope: Incomplete) {
+        if let Some(id) = scope.provider {
+            let Some(counts) = self.providers.get_mut(&id) else {
+                return;
+            };
+            counts.invalidate(archived, scope.interactive);
+        } else {
+            for counts in self.providers.values_mut() {
+                counts.invalidate(archived, scope.interactive);
+            }
+        }
+        self.warning = Some("部分会话文件缺失、损坏或不可安全读取，相关统计暂不可用".into());
+    }
+}
+
+pub fn statistics(
+    profile: &Profile,
+    workspace: ProviderWorkspaceSnapshot,
+    cache: &mut IncrementalSessionCache,
+) -> SessionStats {
+    let mut stats = SessionStats {
+        providers: workspace
+            .provider_buckets
+            .into_iter()
+            .map(|b| (b.provider_id, Counts::empty()))
+            .collect(),
+        warning: None,
+    };
+    if let Err(reason) = scan(profile, cache, &mut stats) {
+        cache.records.clear();
+        for counts in stats.providers.values_mut() {
+            counts.invalidate(false, None);
+            counts.invalidate(true, None);
+        }
+        stats.warning = Some(reason);
+    }
+    stats
+}
+
+fn scan(
     profile: &Profile,
     cache: &mut IncrementalSessionCache,
-) -> AppResult<Vec<ThreadSnapshot>> {
+    stats: &mut SessionStats,
+) -> Result<(), String> {
+    check_profile_root(profile)?;
     let home = profile.home_path();
-    if !home.is_dir() {
-        return Err(AppError::InvalidPath(format!(
-            "CODEX_HOME does not exist or is not a directory: {}",
-            home.display()
-        )));
-    }
-    let index = read_session_index(&home)?;
-    let mut snapshots = Vec::new();
-    let mut refreshed_entries = HashMap::new();
-
-    for (directory, archived) in SESSION_DIRS {
-        let root = home.join(directory);
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(&root).follow_links(false) {
-            let entry = entry.map_err(|error| AppError::Message(error.to_string()))?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
-                continue;
-            }
-
-            let path = entry.path().to_path_buf();
-            let metadata = fs::metadata(&path)?;
-            let modified_nanos = metadata
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let cached = cache.entries.get(&path).filter(|cached| {
-                cached.size_bytes == metadata.len()
-                    && cached.modified_nanos == modified_nanos
-                    && cached.archived == archived
-            });
-            let snapshot = match cached {
-                Some(cached) => Ok(cached.snapshot.clone()),
-                None => read_snapshot(&home, &path, archived, &index),
-            };
-            match snapshot {
-                Ok(mut snapshot) => {
-                    refresh_snapshot_index_metadata(&mut snapshot, &index);
-                    snapshot.normalized_lines.clear();
-                    refreshed_entries.insert(
-                        path,
-                        CachedThreadSnapshot {
-                            size_bytes: metadata.len(),
-                            modified_nanos,
-                            archived,
-                            snapshot: snapshot.clone(),
-                        },
-                    );
-                    snapshots.push(snapshot);
-                }
-                Err(error) => eprintln!(
-                    "skipping invalid rollout {}: {error}",
-                    entry.path().display()
-                ),
+    let mut next = HashMap::new();
+    for (i, name) in ROOTS.iter().enumerate() {
+        let root = home.join(name);
+        let archived = i == 1;
+        let failure = || format!("{name} 目录不安全或无法读取，会话统计暂不可用");
+        match fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !cache.seen[i] => continue,
+            Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => cache.seen[i] = true,
+            _ => {
+                cache.seen[i] = true;
+                return Err(failure());
             }
         }
-    }
-    cache.entries = refreshed_entries;
-    snapshots.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let mut seen = std::collections::HashSet::new();
-    snapshots.retain(|snapshot| seen.insert(snapshot.thread_id.clone()));
-    Ok(snapshots)
-}
-
-fn refresh_snapshot_index_metadata(snapshot: &mut ThreadSnapshot, index: &HashMap<String, Value>) {
-    let index_entry = index.get(&snapshot.thread_id).cloned().unwrap_or_else(|| {
-        json!({
-            "id": snapshot.thread_id,
-            "thread_name": snapshot.thread_id,
-        })
-    });
-    snapshot.title = index_title(&index_entry).unwrap_or_else(|| snapshot.thread_id.clone());
-    snapshot.updated_at =
-        index_updated_at(&index_entry).or_else(|| modified_at(&snapshot.rollout_path));
-    snapshot.session_index_entry = index_entry;
-}
-
-pub fn find_snapshot_by_thread_id(
-    profile: &Profile,
-    thread_id: &str,
-) -> AppResult<Option<ThreadSnapshot>> {
-    Ok(scan_profile(profile)?
-        .into_iter()
-        .find(|snapshot| snapshot.thread_id == thread_id))
-}
-
-pub fn aggregate_sessions(profiles: &[Profile]) -> AppResult<Vec<SessionRecord>> {
-    let mut records = HashMap::<String, SessionRecord>::new();
-    for profile in profiles {
-        if !profile.home_path().is_dir() {
-            continue;
+        let canonical = fs::canonicalize(&root).map_err(|_| failure())?;
+        if canonical.parent() != Some(fs::canonicalize(&home).map_err(|_| failure())?.as_path()) {
+            return Err(failure());
         }
-        for snapshot in scan_profile(profile)? {
-            let record = snapshot.to_record(profile);
-            match records.get_mut(&snapshot.thread_id) {
-                Some(existing) => {
-                    existing.locations.extend(record.locations);
-                    if record.updated_at > existing.updated_at {
-                        existing.title = record.title;
-                        existing.cwd = record.cwd;
-                        existing.provider_id = record.provider_id;
-                        existing.updated_at = record.updated_at;
-                        existing.archived = record.archived;
-                        existing.size_bytes = record.size_bytes;
-                        existing.sha256 = record.sha256;
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            let meta = fs::symlink_metadata(&dir).map_err(|_| failure())?;
+            if !meta.is_dir()
+                || is_link_or_reparse(&meta)
+                || !fs::canonicalize(&dir)
+                    .map_err(|_| failure())?
+                    .starts_with(&canonical)
+            {
+                return Err(failure());
+            }
+            for entry in fs::read_dir(&dir).map_err(|_| failure())? {
+                let path = entry.map_err(|_| failure())?.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let rollout = name.starts_with("rollout-") && name.ends_with(".jsonl");
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) if !is_link_or_reparse(&m) => m,
+                    _ => {
+                        stats.incomplete(archived, Incomplete::default());
+                        continue;
+                    }
+                };
+                if rollout && !meta.is_file() {
+                    stats.incomplete(archived, Incomplete::default());
+                } else if meta.is_dir() {
+                    pending.push(path);
+                } else if rollout {
+                    match read_record(&path, &canonical, archived, cache.records.get(&path)) {
+                        Ok(record) => {
+                            next.insert(path, record);
+                        }
+                        Err(scope) => stats.incomplete(archived, scope),
                     }
                 }
-                None => {
-                    records.insert(snapshot.thread_id, record);
-                }
             }
         }
     }
-    let mut values = records.into_values().collect::<Vec<_>>();
-    values.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    Ok(values)
-}
-
-pub(crate) fn read_snapshot(
-    home: &Path,
-    rollout_path: &Path,
-    archived: bool,
-    index: &HashMap<String, Value>,
-) -> AppResult<ThreadSnapshot> {
-    validate_rollout_path(home, rollout_path)?;
-    let raw_bytes = fs::read(rollout_path)?;
-    let raw_sha256 = hash_bytes(&raw_bytes);
-    let raw = String::from_utf8(raw_bytes).map_err(|error| {
-        AppError::InvalidSession(format!(
-            "{} is not valid UTF-8: {error}",
-            rollout_path.display()
-        ))
-    })?;
-    let mut normalized_lines = Vec::new();
-    let mut session_meta = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    // Choose the newest file, preferring active over archived on tied mtimes.
+    let mut unique = HashMap::new();
+    for (path, record) in &next {
+        let candidate = (record.modified, !record.archived, path);
+        let best = unique.entry(&record.id).or_insert(candidate);
+        *best = (*best).max(candidate);
+    }
+    for (_, _, path) in unique.into_values() {
+        let record = &next[path];
+        if let Some(counts) = stats.providers.get_mut(&record.provider) {
+            counts.count(record);
         }
-        let parsed: Value = serde_json::from_str(trimmed).map_err(|error| {
-            AppError::InvalidSession(format!(
-                "{} contains invalid JSON: {error}",
-                rollout_path.display()
-            ))
-        })?;
-        if session_meta.is_none()
-            && parsed.get("type").and_then(Value::as_str) == Some("session_meta")
-        {
-            session_meta = Some(parsed.clone());
-        }
-        normalized_lines.push(normalize_for_comparison(parsed)?);
     }
-
-    let meta = session_meta.ok_or_else(|| {
-        AppError::InvalidSession(format!("{} has no session_meta", rollout_path.display()))
-    })?;
-    let payload = meta.get("payload").unwrap_or(&meta);
-    let thread_id = payload
-        .get("id")
-        .or_else(|| payload.get("session_id"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| AppError::InvalidSession("session_meta has no thread id".into()))?
-        .to_string();
-    let cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let provider_id = payload
-        .get("model_provider")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let source_kind = classify_source(payload);
-    let agent_nickname = explicit_agent_nickname(payload);
-    let parent_thread_id = explicit_parent_thread_id(payload);
-    let index_entry = index.get(&thread_id).cloned().unwrap_or_else(|| {
-        json!({
-            "id": thread_id,
-            "thread_name": thread_id,
-        })
-    });
-    let title = index_title(&index_entry).unwrap_or_else(|| thread_id.clone());
-    let updated_at = index_updated_at(&index_entry).or_else(|| modified_at(rollout_path));
-    let content_sha256 = hash_lines(&normalized_lines);
-    let size_bytes = fs::metadata(rollout_path)?.len();
-    Ok(ThreadSnapshot {
-        thread_id,
-        title,
-        cwd,
-        provider_id,
-        updated_at,
-        archived,
-        size_bytes,
-        content_sha256,
-        raw_sha256,
-        source_kind,
-        agent_nickname,
-        parent_thread_id,
-        rollout_path: rollout_path.to_path_buf(),
-        normalized_lines,
-        session_index_entry: index_entry,
-    })
-}
-
-pub fn thread_parent_ids(home: &Path) -> HashMap<String, String> {
-    let Some(database_path) = latest_state_database(home) else {
-        return HashMap::new();
-    };
-    let Ok(connection) = Connection::open_with_flags(
-        database_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(mut statement) =
-        connection.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
-    else {
-        return HashMap::new();
-    };
-    let Ok(rows) = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }) else {
-        return HashMap::new();
-    };
-
-    rows.filter_map(Result::ok)
-        .filter(|(parent, child)| !parent.trim().is_empty() && !child.trim().is_empty())
-        .map(|(parent, child)| (child, parent))
-        .collect()
-}
-
-fn latest_state_database(home: &Path) -> Option<PathBuf> {
-    fs::read_dir(home)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let version = name
-                .strip_prefix("state_")?
-                .strip_suffix(".sqlite")?
-                .parse::<u64>()
-                .ok()?;
-            Some((version, entry.path()))
-        })
-        .max_by_key(|(version, _)| *version)
-        .map(|(_, path)| path)
-}
-
-fn explicit_parent_thread_id(payload: &Value) -> Option<String> {
-    const KEYS: [&str; 4] = [
-        "parent_thread_id",
-        "parentThreadId",
-        "parent_id",
-        "parentId",
-    ];
-    KEYS.iter()
-        .find_map(|key| payload.get(key).and_then(Value::as_str))
-        .or_else(|| {
-            payload.pointer("/source/subagent").and_then(|source| {
-                KEYS.iter()
-                    .find_map(|key| source.get(key).and_then(Value::as_str))
-            })
-        })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn explicit_agent_nickname(payload: &Value) -> Option<String> {
-    const KEYS: [&str; 2] = ["agent_nickname", "agentNickname"];
-    const NESTED_PATHS: [&str; 2] = ["/source/subagent/thread_spawn", "/source/subagent"];
-
-    KEYS.iter()
-        .find_map(|key| payload.get(key).and_then(Value::as_str))
-        .or_else(|| {
-            NESTED_PATHS.iter().find_map(|path| {
-                let source = payload.pointer(path)?;
-                KEYS.iter()
-                    .find_map(|key| source.get(key).and_then(Value::as_str))
-            })
-        })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn classify_source(payload: &Value) -> ThreadSourceKind {
-    if payload
-        .get("thread_source")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.eq_ignore_ascii_case("user"))
-    {
-        return ThreadSourceKind::Internal;
-    }
-    match payload.get("source") {
-        Some(Value::String(value)) if value.eq_ignore_ascii_case("cli") => ThreadSourceKind::Cli,
-        Some(Value::String(value)) if value.eq_ignore_ascii_case("vscode") => {
-            ThreadSourceKind::Vscode
-        }
-        Some(Value::Object(source))
-            if ["subagent", "review", "compact"]
-                .iter()
-                .any(|key| source.contains_key(*key)) =>
-        {
-            ThreadSourceKind::Internal
-        }
-        Some(_) | None => ThreadSourceKind::Unknown,
-    }
-}
-
-fn validate_rollout_path(home: &Path, rollout_path: &Path) -> AppResult<()> {
-    if fs::symlink_metadata(rollout_path)?.file_type().is_symlink() {
-        return Err(AppError::InvalidPath(format!(
-            "rollout is a symbolic link: {}",
-            rollout_path.display()
-        )));
-    }
-    let canonical_home = fs::canonicalize(home)?;
-    let canonical_rollout = fs::canonicalize(rollout_path)?;
-    if !canonical_rollout.starts_with(&canonical_home) {
-        return Err(AppError::InvalidPath(format!(
-            "rollout escapes CODEX_HOME: {}",
-            rollout_path.display()
-        )));
-    }
+    cache.records = next;
     Ok(())
 }
 
-fn normalize_for_comparison(mut value: Value) -> AppResult<String> {
-    if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-        if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-            if payload.contains_key("id") {
-                payload.insert("id".into(), Value::String("__thread_id__".into()));
-            }
-            if payload.contains_key("session_id") {
-                payload.insert("session_id".into(), Value::String("__thread_id__".into()));
-            }
-            payload.insert(
-                "model_provider".into(),
-                Value::String("__provider__".into()),
-            );
+fn open_rollout(path: &Path, root: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || is_link_or_reparse(&meta) || !fs::canonicalize(path)?.starts_with(root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn read_record(
+    path: &Path,
+    root: &Path,
+    archived: bool,
+    cached: Option<&Record>,
+) -> Result<Record, Incomplete> {
+    let file = open_rollout(path, root).map_err(|_| Incomplete::default())?;
+    let meta = file.metadata().map_err(|_| Incomplete::default())?;
+    if !meta.is_file() || is_link_or_reparse(&meta) {
+        return Err(Incomplete::default());
+    }
+    let modified = meta.modified().map_err(|_| Incomplete::default())?;
+    let bytes = meta.len();
+    if let Some(existing) =
+        cached.filter(|r| r.modified == modified && r.bytes == bytes && r.archived == archived)
+    {
+        return Ok(existing.clone());
+    }
+    let mut incomplete = Incomplete::default();
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // A damaged rollout can contain one unterminated line. Bound the
+        // buffer so it cannot consume memory proportional to the whole chat.
+        const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+        let Ok(n) =
+            std::io::Read::take(&mut reader, MAX_LINE_BYTES + 1).read_until(b'\n', &mut line)
+        else {
+            break;
+        };
+        if n == 0 || n as u64 > MAX_LINE_BYTES {
+            break;
         }
-    }
-    serde_json::to_string(&value).map_err(AppError::from)
-}
-
-fn hash_lines(lines: &[String]) -> String {
-    let mut hasher = Sha256::new();
-    for line in lines {
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
-    }
-    hex::encode(hasher.finalize())
-}
-
-pub fn hash_file_raw(path: &Path) -> AppResult<String> {
-    Ok(hash_bytes(&fs::read(path)?))
-}
-
-fn hash_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-fn read_session_index(home: &Path) -> AppResult<HashMap<String, Value>> {
-    let path = home.join(SESSION_INDEX);
-    if !path.exists() {
-        return Ok(HashMap::new());
-    }
-    let reader = BufReader::new(File::open(path)?);
-    let mut index = HashMap::new();
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let json_line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
+        let Ok(value) = serde_json::from_slice::<Value>(json_line) else {
             continue;
         };
-        if let Some(id) = value
-            .get("id")
-            .or_else(|| value.get("thread_id"))
-            .and_then(Value::as_str)
-        {
-            index.insert(id.to_string(), value);
+        if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+            continue;
         }
+        let payload = value.get("payload").unwrap_or(&value);
+        let field = |key: &str| {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let provider = field("model_provider").map(provider_id);
+        let interactive = !field("thread_source").is_some_and(|v| !v.eq_ignore_ascii_case("user"))
+            && field("source")
+                .is_some_and(|s| s.eq_ignore_ascii_case("cli") || s.eq_ignore_ascii_case("vscode"));
+        if let (Some(id), Some(provider)) = (field("id").or_else(|| field("session_id")), provider)
+        {
+            return Ok(Record {
+                id: id.into(),
+                provider: provider.into(),
+                interactive,
+                archived,
+                modified,
+                bytes,
+            });
+        }
+        incomplete = Incomplete {
+            provider: provider.map(str::to_owned),
+            interactive: payload.get("source").map(|_| interactive),
+        };
     }
-    Ok(index)
-}
-
-fn index_title(value: &Value) -> Option<String> {
-    ["thread_name", "title", "name"]
-        .iter()
-        .find_map(|key| value.get(key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn index_updated_at(value: &Value) -> Option<String> {
-    ["updated_at", "updatedAt"]
-        .iter()
-        .find_map(|key| value.get(key))
-        .and_then(|value| match value {
-            Value::String(text) => Some(text.clone()),
-            Value::Number(number) => number.as_i64().and_then(timestamp_to_rfc3339),
-            _ => None,
-        })
-}
-
-fn timestamp_to_rfc3339(timestamp: i64) -> Option<String> {
-    let value = if timestamp > 1_000_000_000_000 {
-        DateTime::<Utc>::from_timestamp_millis(timestamp)
-    } else {
-        DateTime::<Utc>::from_timestamp(timestamp, 0)
-    }?;
-    Some(value.to_rfc3339())
-}
-
-fn modified_at(path: &Path) -> Option<String> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
-    Some(DateTime::<Utc>::from(modified).to_rfc3339())
+    Err(incomplete)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{discovery, profiles, store::Store};
+    use serde_json::json;
+    use std::time::Duration;
 
-    fn write_rollout(root: &Path, provider: &str, extra: &str) -> PathBuf {
-        let directory = root.join("sessions/2026/08/13");
-        fs::create_dir_all(&directory).expect("create sessions");
-        let path = directory.join("rollout-test.jsonl");
-        fs::write(
-            &path,
-            format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"thread-1\",\"cwd\":\"/tmp/project\",\"model_provider\":\"{provider}\"}}}}\n{{\"type\":\"message\",\"payload\":{{\"text\":\"hello\"}}}}\n{extra}"
-            ),
+    fn fixture() -> (tempfile::TempDir, Store, Profile, IncrementalSessionCache) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("config.toml"), "model_provider = 'Relay'\n").unwrap();
+        let profile = profiles::from_discovery(discovery::describe_home(home, "test"));
+        let store = Store::open(temp.path()).unwrap();
+        store.insert_profile(&profile).unwrap();
+        (temp, store, profile, IncrementalSessionCache::default())
+    }
+
+    fn refresh(
+        store: &Store,
+        profile: &Profile,
+        cache: &mut IncrementalSessionCache,
+    ) -> SessionStats {
+        statistics(profile, profiles::workspace(store, profile).unwrap(), cache)
+    }
+
+    fn rollout(home: &Path, name: &str, payload: Value, seconds: u64) -> u64 {
+        let path = home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = format!(
+            "{{}}\n{}\n",
+            json!({"type": "session_meta", "payload": payload})
         )
-        .expect("write rollout");
-        path
+        .into_bytes();
+        // Even a non-UTF8 body after the first metadata row should never be parsed.
+        bytes.extend_from_slice(b"\xff private body");
+        fs::write(&path, &bytes).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds))
+            .unwrap();
+        bytes.len() as u64
     }
 
-    #[test]
-    fn provider_does_not_change_content_hash() {
-        let left = tempfile::tempdir().expect("left");
-        let right = tempfile::tempdir().expect("right");
-        let left_path = write_rollout(left.path(), "openai", "");
-        let right_path = write_rollout(right.path(), "relay", "");
-        let a =
-            read_snapshot(left.path(), &left_path, false, &HashMap::new()).expect("left snapshot");
-        let b = read_snapshot(right.path(), &right_path, false, &HashMap::new())
-            .expect("right snapshot");
-        assert_eq!(a.content_sha256, b.content_sha256);
-    }
-
-    #[test]
-    fn reads_parent_relationships_from_the_latest_official_state_database() {
-        let root = tempfile::tempdir().expect("root");
-        for (version, parent) in [(1, "old-parent"), (3, "current-parent")] {
-            let connection = Connection::open(root.path().join(format!("state_{version}.sqlite")))
-                .expect("state database");
-            connection
-                .execute_batch(
-                    "CREATE TABLE thread_spawn_edges (
-                        parent_thread_id TEXT NOT NULL,
-                        child_thread_id TEXT NOT NULL,
-                        status TEXT NOT NULL
-                    );",
-                )
-                .expect("spawn edge table");
-            connection
-                .execute(
-                    "INSERT INTO thread_spawn_edges VALUES (?1, 'child', 'completed')",
-                    [parent],
-                )
-                .expect("spawn edge");
+    fn assert_unavailable(stats: &SessionStats) {
+        assert!(stats.warning.is_some());
+        assert_eq!(stats.providers.len(), 2);
+        for c in stats.providers.values() {
+            assert_eq!(
+                (
+                    c.active_root_thread_count,
+                    c.archived_thread_count,
+                    c.internal_thread_count,
+                    c.total_bytes
+                ),
+                (None, None, None, None)
+            );
         }
-
-        let relationships = thread_parent_ids(root.path());
-
-        assert_eq!(
-            relationships.get("child").map(String::as_str),
-            Some("current-parent")
-        );
     }
 
     #[test]
-    fn only_explicit_internal_sources_are_classified_as_internal() {
-        assert_eq!(
-            classify_source(&json!({
-                "thread_source": "subagent",
-                "source": { "subagent": { "other": "worker" } }
-            })),
-            ThreadSourceKind::Internal
+    fn counts_by_id_and_class_without_index_or_history_cards_and_never_writes() {
+        let (_temp, store, profile, mut cache) = fixture();
+        let home = profile.home_path();
+        fs::create_dir(home.join("session_index.jsonl")).unwrap();
+        fs::write(home.join("sqlite"), [0xff]).unwrap();
+        fs::create_dir(home.join(".codex-global-state.json")).unwrap();
+        let a = "sessions/day/rollout-a.jsonl";
+        let b = "sessions/day/rollout-b.jsonl";
+        let c = "archived_sessions/rollout-c.jsonl";
+        let d = "sessions/day/rollout-d.jsonl";
+        let e = "archived_sessions/rollout-e.jsonl";
+        let f = "sessions/day/rollout-f.jsonl";
+        let g = "sessions/day/rollout-g.jsonl";
+        let cli = json!({"id": "one", "model_provider": "Relay", "source": "cli"});
+        let active = rollout(&home, a, cli.clone(), 2);
+        let child = rollout(
+            &home,
+            b,
+            json!({"id": "two", "model_provider": "Relay", "source": "cli", "thread_source": "subagent"}),
+            1,
         );
-        assert_eq!(
-            classify_source(&json!({
-                "thread_source": "user",
-                "source": { "desktop": { "surface": "codex" } }
-            })),
-            ThreadSourceKind::Unknown
+        rollout(&home, c, cli, 2); // tied archive loses
+        rollout(
+            &home,
+            d,
+            json!({"id":"three","model_provider":"openai","source":"vscode"}),
+            1,
         );
-        assert_eq!(
-            classify_source(&json!({
-                "thread_source": "user",
-                "source": ["vscode"]
-            })),
-            ThreadSourceKind::Unknown
+        let archived = rollout(
+            &home,
+            e,
+            json!({"id":"three","model_provider":"Relay","source":{"subagent":{}}}),
+            3,
         );
-    }
-
-    #[test]
-    fn reads_subagent_nickname_and_rejects_missing_or_blank_names() {
-        assert_eq!(
-            explicit_agent_nickname(&json!({ "agent_nickname": "Fermat" })).as_deref(),
-            Some("Fermat")
+        let official = rollout(
+            &home,
+            f,
+            json!({"id":"four","model_provider":"OpenAI","source":"vscode"}),
+            4,
         );
-        assert_eq!(
-            explicit_agent_nickname(&json!({
-                "source": {
-                    "subagent": {
-                        "thread_spawn": { "agent_nickname": "Boyle" }
-                    }
-                }
-            }))
-            .as_deref(),
-            Some("Boyle")
+        rollout(
+            &home,
+            g,
+            json!({"id":"five","model_provider":"old","source":"cli"}),
+            5,
         );
-        assert_eq!(
-            explicit_agent_nickname(&json!({ "agent_nickname": "   " })),
-            None
-        );
-        assert_eq!(
-            explicit_agent_nickname(&json!({
-                "source": { "subagent": { "other": "guardian" } }
-            })),
-            None
-        );
-    }
-
-    #[test]
-    fn incremental_scan_refreshes_changed_rollouts_and_removes_deleted_rollouts() {
-        let root = tempfile::tempdir().expect("root");
-        let profile = Profile {
-            id: "profile".into(),
-            name: "profile".into(),
-            kind: crate::models::ProfileKind::CustomApi,
-            codex_home: root.path().to_string_lossy().to_string(),
-            provider_id: "openai".into(),
-            app_path: None,
-            discovery_source: "test".into(),
-            discovery_state: "active".into(),
-            last_seen_at: Some(Utc::now().to_rfc3339()),
-            unavailable_reason: None,
-            providers: Vec::new(),
-            config_profiles: Vec::new(),
-            created_at: Utc::now().to_rfc3339(),
-            updated_at: Utc::now().to_rfc3339(),
+        fs::write(home.join("sessions/day/ignored.jsonl"), "bad").unwrap();
+        let snapshot = || {
+            let mut files = ["sessions/day", "archived_sessions"]
+                .into_iter()
+                .flat_map(|folder| fs::read_dir(home.join(folder)).unwrap())
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.path(),
+                        entry.metadata().unwrap().modified().unwrap(),
+                        fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
         };
-        let rollout = write_rollout(root.path(), "openai", "");
-        let mut cache = IncrementalSessionCache::default();
-        let initial = scan_profile_incremental(&profile, &mut cache).expect("initial scan");
-        assert_eq!(initial.len(), 1);
-        let initial_hash = initial[0].raw_sha256.clone();
-        cache
-            .entries
-            .get_mut(&rollout)
-            .expect("cached rollout")
-            .snapshot
-            .raw_sha256 = "cached-marker".into();
-        let unchanged = scan_profile_incremental(&profile, &mut cache).expect("cached scan");
-        assert_eq!(unchanged[0].raw_sha256, "cached-marker");
+        let before = snapshot();
+        for _ in 0..2 {
+            let stats = refresh(&store, &profile, &mut cache);
+            assert!(stats.warning.is_none());
+            assert_eq!(stats.providers.len(), 2);
+            assert_eq!(
+                stats.providers["Relay"],
+                Counts {
+                    active_root_thread_count: Some(1),
+                    archived_thread_count: Some(1),
+                    internal_thread_count: Some(1),
+                    total_bytes: Some(active + child + archived)
+                }
+            );
+            assert_eq!(
+                stats.providers["openai"],
+                Counts {
+                    active_root_thread_count: Some(1),
+                    total_bytes: Some(official),
+                    ..Counts::empty()
+                }
+            );
+            let wire = serde_json::to_string(&stats).unwrap();
+            for value in ["rollout-", "old", "private body", "one", "three"] {
+                assert!(!wire.contains(value));
+            }
+        }
+        assert_eq!(before, snapshot());
+        assert_eq!(cache.records.len(), 7);
+        let new = rollout(
+            &home,
+            c,
+            json!({"id":"one","model_provider":"Relay","source":"cli"}),
+            10,
+        );
+        let stats = refresh(&store, &profile, &mut cache);
+        assert_eq!(stats.providers["Relay"].archived_thread_count, Some(2));
+        assert_eq!(stats.providers["Relay"].active_root_thread_count, Some(0));
+        assert_eq!(
+            stats.providers["Relay"].total_bytes,
+            Some(new + child + archived)
+        );
+    }
 
-        fs::write(
-            &rollout,
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"openai\"}}\n{\"type\":\"message\",\"payload\":{\"text\":\"changed\"}}\n",
+    #[test]
+    fn zeros_and_incomplete_metrics_recover_without_reusing_the_last_good_count() {
+        let (_temp, store, profile, mut cache) = fixture();
+        let home = profile.home_path();
+        let empty = refresh(&store, &profile, &mut cache);
+        assert!(empty.warning.is_none());
+        assert!(empty.providers.values().all(|c| c == &Counts::empty()));
+        let valid = json!({"id":"valid","source":"cli","model_provider":"Relay"});
+        rollout(&home, "sessions/rollout-ok.jsonl", valid, 1);
+        let bad = "sessions/rollout-bad.jsonl";
+        rollout(
+            &home,
+            bad,
+            json!({"id":"test","source":"cli","model_provider":"Relay"}),
+            1,
+        );
+        assert_eq!(
+            refresh(&store, &profile, &mut cache).providers["Relay"].active_root_thread_count,
+            Some(2)
+        );
+        rollout(
+            &home,
+            bad,
+            json!({"source":"cli","model_provider":"Relay"}),
+            2,
+        );
+        let partial = refresh(&store, &profile, &mut cache);
+        assert!(partial.warning.is_some());
+        assert_eq!(
+            partial.providers["Relay"],
+            Counts {
+                active_root_thread_count: None,
+                total_bytes: None,
+                ..Counts::empty()
+            }
+        );
+        assert_eq!(partial.providers["openai"], Counts::empty());
+        assert_eq!(cache.records.len(), 1);
+        fs::write(home.join(bad), b"{broken").unwrap();
+        for counts in refresh(&store, &profile, &mut cache).providers.values() {
+            assert_eq!(
+                counts,
+                &Counts {
+                    active_root_thread_count: None,
+                    internal_thread_count: None,
+                    total_bytes: None,
+                    ..Counts::empty()
+                }
+            );
+        }
+        fs::remove_file(home.join(bad)).unwrap();
+        let archived = "archived_sessions/rollout-broken.jsonl";
+        rollout(&home, archived, json!({"id": "missing-provider"}), 1);
+        let stats = refresh(&store, &profile, &mut cache);
+        for counts in stats.providers.values() {
+            assert_eq!(counts.archived_thread_count, None);
+            assert_eq!(counts.internal_thread_count, Some(0));
+            assert_eq!(counts.total_bytes, None);
+        }
+        assert_eq!(stats.providers["Relay"].active_root_thread_count, Some(1));
+        fs::remove_file(home.join(archived)).unwrap();
+        let stats = refresh(&store, &profile, &mut cache);
+        assert!(stats.warning.is_none());
+        assert_eq!(stats.providers["openai"], Counts::empty());
+        assert_eq!(stats.providers["Relay"].archived_thread_count, Some(0));
+        assert!(stats.providers["Relay"].total_bytes.is_some());
+    }
+
+    #[test]
+    fn lost_root_is_not_an_empty_root_and_a_disappearing_file_cannot_hit_the_cache() {
+        let (_temp, store, profile, mut cache) = fixture();
+        let home = profile.home_path();
+        let path = "sessions/rollout-short.jsonl";
+        rollout(
+            &home,
+            path,
+            json!({"id":"one","model_provider":"openai","source":"cli"}),
+            1,
+        );
+        refresh(&store, &profile, &mut cache);
+        let cached = cache.records.get(&home.join(path)).unwrap();
+        fs::remove_file(home.join(path)).unwrap();
+        assert!(read_record(
+            &home.join(path),
+            &home.join("sessions"),
+            false,
+            Some(cached)
         )
-        .expect("update rollout");
-        let changed = scan_profile_incremental(&profile, &mut cache).expect("changed scan");
-        assert_eq!(changed.len(), 1);
-        assert_ne!(initial_hash, changed[0].raw_sha256);
+        .is_err());
+        fs::remove_dir(home.join("sessions")).unwrap();
+        assert_unavailable(&refresh(&store, &profile, &mut cache));
+        assert!(cache.records.is_empty());
+        fs::create_dir(home.join("sessions")).unwrap();
+        assert_eq!(
+            refresh(&store, &profile, &mut cache).providers["openai"],
+            Counts::empty()
+        );
+    }
 
-        fs::remove_file(rollout).expect("delete rollout");
-        let deleted = scan_profile_incremental(&profile, &mut cache).expect("deleted scan");
-        assert!(deleted.is_empty());
+    #[test]
+    fn nested_link_is_skipped_and_a_linked_root_disables_all_metrics() {
+        let (temp, store, profile, mut cache) = fixture();
+        let home = temp.path().join("codex");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(home.join("archived_sessions")).unwrap();
+        let file = outside.join("rollout-outside.jsonl");
+        fs::write(&file, b"outside").unwrap();
+        crate::link_test_directory(&outside, &home.join("archived_sessions/nested"));
+        let stats = refresh(&store, &profile, &mut cache);
+        assert!(stats.warning.is_some());
+        for counts in stats.providers.values() {
+            assert_eq!(
+                counts,
+                &Counts {
+                    archived_thread_count: None,
+                    total_bytes: None,
+                    ..Counts::empty()
+                }
+            );
+        }
+        crate::link_test_directory(&outside, &home.join("sessions"));
+        assert_unavailable(&refresh(&store, &profile, &mut cache));
+        assert!(cache.records.is_empty());
+        assert_eq!(fs::read(file).unwrap(), b"outside");
     }
 }

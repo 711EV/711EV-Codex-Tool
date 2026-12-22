@@ -1,4 +1,3 @@
-mod app_server;
 mod discovery;
 mod error;
 mod mcp;
@@ -8,17 +7,19 @@ pub mod portable;
 mod process;
 mod profiles;
 mod provider_config;
-mod replication;
 mod sessions;
 mod store;
 mod window;
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 use chrono::Utc;
@@ -26,17 +27,16 @@ use chrono::Utc;
 use tauri::{Emitter, Manager, WindowEvent};
 
 use models::{
-    AppState, ArchiveCleanupPreview, ArchiveCleanupResult, DiscoveryReport, ProviderConfigInput,
-    ProviderConfigTemplate, ProviderConfigView, ProviderSwitchResult, ProviderWorkspaceSnapshot,
-    ReplicaMapping, ReplicationPreview, ReplicationProgress, ReplicationResult, SessionRecord,
-    UpdateSyncPreview,
+    AppState, DiscoveryReport, ProfileIssue, ProviderConfigInput, ProviderConfigTemplate,
+    ProviderConfigView, ProviderSwitchResult, ProviderWorkspaceSnapshot,
 };
 use store::Store;
 
 struct AppContext {
     data_dir: PathBuf,
-    store: Mutex<Store>,
-    provider_scan_cache: Arc<Mutex<HashMap<String, sessions::IncrementalSessionCache>>>,
+    store: OnceLock<Mutex<Store>>,
+    snapshot_watcher: OnceLock<()>,
+    provider_scan_cache: Mutex<HashMap<String, Arc<Mutex<sessions::IncrementalSessionCache>>>>,
 }
 
 pub struct AppLifecycle {
@@ -63,8 +63,15 @@ pub fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn lock_store(context: &AppContext) -> Result<std::sync::MutexGuard<'_, Store>, String> {
+    // Report database startup errors through the retryable workspace gate.
+    if context.store.get().is_none() {
+        let store = Store::open(&context.data_dir).map_err(String::from)?;
+        let _ = context.store.set(Mutex::new(store));
+    }
     context
         .store
+        .get()
+        .expect("store initialized")
         .lock()
         .map_err(|_| "local database lock is unavailable".to_string())
 }
@@ -74,29 +81,34 @@ fn get_app_state(context: tauri::State<'_, AppContext>) -> Result<AppState, Stri
     let profiles = lock_store(&context)?
         .list_selectable_profiles()
         .map_err(String::from)?;
-    let app_server_path = profiles
-        .iter()
-        .find_map(|profile| app_server::detect(profile.app_path.as_deref()))
-        .or_else(|| app_server::detect(None))
-        .map(|path| path.to_string_lossy().to_string());
     Ok(AppState {
         data_dir: context.data_dir.to_string_lossy().to_string(),
         platform: std::env::consts::OS.to_string(),
         profiles,
-        app_server_path,
     })
 }
 
 #[tauri::command]
-fn discover_profiles(context: tauri::State<'_, AppContext>) -> Result<DiscoveryReport, String> {
-    let recovery_store = Store::open(&context.data_dir).map_err(String::from)?;
-    provider_config::recover_transactions(&context.data_dir, &recovery_store)
-        .map_err(String::from)?;
-    let report = {
-        let store = lock_store(&context)?;
-        discover_and_register(&context.data_dir, &store)?
-    };
-    provider_config::poll_official_snapshots(&context.data_dir).map_err(String::from)?;
+async fn discover_profiles(
+    context: tauri::State<'_, AppContext>,
+) -> Result<DiscoveryReport, String> {
+    let data_dir = context.data_dir.clone();
+    let report =
+        tauri::async_runtime::spawn_blocking(move || -> Result<DiscoveryReport, String> {
+            let store = Store::open(&data_dir).map_err(String::from)?;
+            let mut issues =
+                provider_config::recover_all(&data_dir, &store).map_err(String::from)?;
+            let mut report = discover_and_register(&store)?;
+            issues
+                .extend(provider_config::poll_official_snapshots(&data_dir).map_err(String::from)?);
+            report.issues.extend(issues);
+            Ok(report)
+        })
+        .await
+        .map_err(|_| "配置目录检测任务失败".to_string())??;
+    context.snapshot_watcher.get_or_init(|| {
+        provider_config::start_official_snapshot_watcher(context.data_dir.clone());
+    });
     Ok(report)
 }
 
@@ -160,267 +172,40 @@ async fn provider_switch(
 }
 
 #[tauri::command]
-fn scan_sessions(
-    context: tauri::State<'_, AppContext>,
-    profile_id: Option<String>,
-) -> Result<Vec<SessionRecord>, String> {
-    let store = lock_store(&context)?;
-    if let Some(profile_id) = profile_id {
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        return sessions::scan_profile(&profile)
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| value.to_record(&profile))
-                    .collect()
-            })
-            .map_err(String::from);
-    }
-    let profiles = store.list_active_profiles().map_err(String::from)?;
-    sessions::aggregate_sessions(&profiles).map_err(String::from)
-}
-
-#[tauri::command]
 async fn provider_workspace(
     context: tauri::State<'_, AppContext>,
     profile_id: String,
-    provider_id: Option<String>,
 ) -> Result<ProviderWorkspaceSnapshot, String> {
-    let profile = {
+    let store = lock_store(&context)?;
+    let profile = store.get_profile(&profile_id).map_err(String::from)?;
+    profiles::workspace(&store, &profile)
+}
+
+#[tauri::command]
+async fn provider_session_stats(
+    context: tauri::State<'_, AppContext>,
+    profile_id: String,
+) -> Result<sessions::SessionStats, String> {
+    let (profile, workspace) = {
         let store = lock_store(&context)?;
-        store.get_profile(&profile_id).map_err(String::from)?
+        let profile = store.get_profile(&profile_id).map_err(String::from)?;
+        let workspace = profiles::workspace(&store, &profile)?;
+        (profile, workspace)
     };
-    let cache = Arc::clone(&context.provider_scan_cache);
-    let data_dir = context.data_dir.clone();
-
+    // Never hold the store or the global cache lock while traversing files.
+    let cache = context
+        .provider_scan_cache
+        .lock()
+        .map_err(|_| "会话统计缓存不可用")?
+        .entry(profile_id)
+        .or_default()
+        .clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let mut profile = profile;
-        let configured = prepare_workspace(&store, &mut profile)?;
-        let pending = profile.discovery_state == "pending";
-        let mut session_cache = cache
-            .lock()
-            .map_err(|_| "provider scan cache lock is unavailable".to_string())?
-            .remove(&profile_id)
-            .unwrap_or_default();
-        let snapshots = if pending {
-            Ok(Vec::new())
-        } else {
-            sessions::scan_profile_incremental(&profile, &mut session_cache)
-        };
-        cache
-            .lock()
-            .map_err(|_| "provider scan cache lock is unavailable".to_string())?
-            .insert(profile_id, session_cache);
-        let snapshots = snapshots.map_err(String::from)?;
-        let mappings = if pending {
-            Vec::new()
-        } else {
-            replication::reconcile_archived_mappings(&store, &profile.id, &snapshots)
-                .map_err(String::from)?
-        };
-        let scan = replication::provider_scan_from_snapshots(&profile, &mappings, snapshots)
-            .map_err(String::from)?;
-        let mut workspace = scan.workspace(provider_id.as_deref());
-        for bucket in &mut workspace.provider_buckets {
-            bucket.configured |= configured.contains(&bucket.provider_id);
-        }
-        Ok(workspace)
+        let mut cache = cache.lock().map_err(|_| "会话统计缓存不可用".to_string())?;
+        Ok(sessions::statistics(&profile, workspace, &mut cache))
     })
     .await
-    .map_err(|error| format!("provider scan task failed: {error}"))?
-}
-
-// Include saved drafts on every refresh, even before Codex has created any sessions.
-fn prepare_workspace(
-    store: &Store,
-    profile: &mut models::Profile,
-) -> Result<HashSet<String>, String> {
-    let home = profile.home_path();
-    discovery::check_home_path(&home)?;
-    let configured = store
-        .list_provider_configs(&profile.id)
-        .map_err(String::from)?
-        .into_iter()
-        .map(|row| row.provider_id)
-        .collect::<HashSet<_>>();
-    let disk = discovery::describe_home(home.clone(), "当前配置");
-    profile.providers = disk.providers;
-    for id in configured.iter().map(String::as_str) {
-        if !profile.providers.iter().any(|entry| entry.id == id) {
-            profile.providers.push(models::DiscoveredProvider {
-                id: id.into(),
-                source_file: home.join("config.toml").to_string_lossy().into_owned(),
-                active: false,
-            });
-        }
-    }
-    Ok(configured)
-}
-
-#[tauri::command]
-async fn archive_cleanup_preview(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    provider_id: String,
-) -> Result<ArchiveCleanupPreview, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::preview_archive_cleanup(&store, &profile, &provider_id).map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("archive cleanup preview task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn archive_cleanup_execute(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    provider_id: String,
-    thread_ids: Vec<String>,
-    force_close_client: bool,
-) -> Result<ArchiveCleanupResult, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::cleanup_archived_sessions(
-            &data_dir,
-            &store,
-            &profile,
-            &provider_id,
-            &thread_ids,
-            force_close_client,
-        )
-        .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("archive cleanup task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn invalid_child_cleanup_preview(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    provider_id: String,
-) -> Result<ArchiveCleanupPreview, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::preview_invalid_child_cleanup(&store, &profile, &provider_id)
-            .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("child cleanup preview task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn invalid_child_cleanup_execute(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    provider_id: String,
-    thread_ids: Vec<String>,
-    force_close_client: bool,
-) -> Result<ArchiveCleanupResult, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::cleanup_invalid_child_sessions(
-            &data_dir,
-            &store,
-            &profile,
-            &provider_id,
-            &thread_ids,
-            force_close_client,
-        )
-        .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("child cleanup task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn replication_preview(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    source_thread_ids: Vec<String>,
-) -> Result<ReplicationPreview, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::preview(&store, &profile, &source_thread_ids).map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("replication preview task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn replication_execute(
-    app: tauri::AppHandle,
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    source_thread_ids: Vec<String>,
-    force_close_client: bool,
-    expected_target_provider: Option<String>,
-    request_id: String,
-) -> Result<ReplicationResult, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        let report = |progress: ReplicationProgress| {
-            let _ = app.emit("replication-progress", progress);
-        };
-        replication::execute(
-            &data_dir,
-            &store,
-            &profile,
-            &source_thread_ids,
-            force_close_client,
-            &request_id,
-            expected_target_provider.as_deref(),
-            &report,
-        )
-        .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("replication execute task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn replication_migrate(
-    app: tauri::AppHandle,
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    source_thread_ids: Vec<String>,
-    force_close_client: bool,
-    request_id: String,
-) -> Result<ReplicationResult, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        let report = |progress: ReplicationProgress| {
-            let _ = app.emit("replication-progress", progress);
-        };
-        replication::migrate(
-            &data_dir,
-            &store,
-            &profile,
-            &source_thread_ids,
-            force_close_client,
-            &request_id,
-            &report,
-        )
-        .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("replication migration task failed: {error}"))?
+    .map_err(|_| "会话统计任务失败".to_string())?
 }
 
 #[tauri::command]
@@ -432,6 +217,7 @@ async fn restart_codex_client(
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(&data_dir).map_err(String::from)?;
         let profile = store.get_profile(&profile_id).map_err(String::from)?;
+        discovery::check_profile_root(&profile)?;
         let home = profile.home_path();
         let started =
             process::force_restart(profile.app_path.as_deref(), &home).map_err(String::from)?;
@@ -444,69 +230,13 @@ async fn restart_codex_client(
     .map_err(|error| format!("ChatGPT restart task failed: {error}"))?
 }
 
-#[tauri::command]
-async fn replication_sync_updates(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    force_close_client: bool,
-) -> Result<ReplicationResult, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::sync_updates(&data_dir, &store, &profile, force_close_client)
-            .map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("replication update sync task failed: {error}"))?
-}
-
-#[tauri::command]
-async fn replication_sync_preview(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-) -> Result<UpdateSyncPreview, String> {
-    let data_dir = context.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let store = Store::open(&data_dir).map_err(String::from)?;
-        let profile = store.get_profile(&profile_id).map_err(String::from)?;
-        replication::preview_updates(&store, &profile).map_err(String::from)
-    })
-    .await
-    .map_err(|error| format!("replication update preview task failed: {error}"))?
-}
-
-#[tauri::command]
-fn replication_history(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-) -> Result<Vec<ReplicaMapping>, String> {
-    let store = lock_store(&context)?;
-    replication::history(&store, &profile_id).map_err(String::from)
-}
-
-#[tauri::command]
-fn replication_cleanup_orphans(
-    context: tauri::State<'_, AppContext>,
-    profile_id: String,
-    force_close_client: bool,
-) -> Result<Vec<ReplicaMapping>, String> {
-    let store = lock_store(&context)?;
-    let profile = store.get_profile(&profile_id).map_err(String::from)?;
-    replication::cleanup_orphans(&store, &profile, force_close_client).map_err(String::from)
-}
-
-fn discover_and_register(
-    data_dir: &std::path::Path,
-    store: &Store,
-) -> Result<DiscoveryReport, String> {
+fn discover_and_register(store: &Store) -> Result<DiscoveryReport, String> {
     let current = store.list_profiles().map_err(String::from)?;
     let scan = discovery::discover(&current);
-    register_discovery(data_dir, store, current, scan, discovery::initial_home)
+    register_discovery(store, current, scan, discovery::initial_home)
 }
 
 fn register_discovery(
-    data_dir: &Path,
     store: &Store,
     current: Vec<models::Profile>,
     mut scan: discovery::DiscoveryScan,
@@ -522,15 +252,17 @@ fn register_discovery(
     for profile in &current {
         let home = profile.home_path();
         if found.contains(&discovery::normalized_path_key(&home))
-            || !home.is_dir()
-            || profile.discovery_state != "active"
+            || profile.last_seen_at.is_none()
             || discovery::check_home_path(&home).is_err()
+            || !home.is_dir()
         {
             continue;
         }
-        if discovery::is_codex_config(&home.join("config.toml"))
+        let config = home.join("config.toml");
+        if discovery::is_codex_config(&config)
+            || (!profile.providers.is_empty() && discovery::check_file(&config).is_err())
             || !store
-                .list_provider_configs(&profile.id)
+                .list_provider_ids(&profile.id)
                 .map_err(String::from)?
                 .is_empty()
         {
@@ -559,7 +291,7 @@ fn register_discovery(
         .collect::<std::collections::HashMap<_, _>>();
     let mut added_count = 0;
     let mut refreshed_count = 0;
-    let mut removed_count = 0;
+    let mut issues = Vec::new();
     let mut unavailable_count = 0;
     let mut seen_paths = HashSet::new();
     let checked_at = Utc::now().to_rfc3339();
@@ -614,88 +346,34 @@ fn register_discovery(
         if seen_paths.contains(&key) {
             continue;
         }
-        if profile.discovery_state == "pending"
-            || discovery::check_home_path(&profile.home_path()).is_err()
-        {
-            store
-                .mark_profile_unavailable(&profile.id, "配置目录不可用，请重新检测", &checked_at)
-                .map_err(String::from)?;
-            unavailable_count += 1;
-            continue;
-        }
-        match discovery::validate_codex_home(&profile.home_path()) {
-            discovery::CodexHomeStatus::Unavailable => {
-                store
-                    .mark_profile_unavailable(&profile.id, "目录不存在或当前无法访问", &checked_at)
-                    .map_err(String::from)?;
-                unavailable_count += 1;
-            }
-            discovery::CodexHomeStatus::Invalid => {
-                if let Some(snapshot_path) = store
-                    .remove_profile_index(&profile.id)
-                    .map_err(String::from)?
-                {
-                    remove_owned_snapshot(data_dir, Path::new(&snapshot_path));
-                }
-                removed_count += 1;
-            }
-            discovery::CodexHomeStatus::Valid => {
-                // A valid registered path should normally be returned by the
-                // candidate scan. Keep it active if a source was temporarily
-                // unavailable during the scan.
-                let mut restored = profile.clone();
-                restored.app_path = restored
-                    .app_path
-                    .as_deref()
-                    .filter(|path| process::is_restartable_client_path(path))
-                    .map(str::to_string);
-                restored.discovery_state = "active".into();
-                restored.last_seen_at = Some(checked_at.clone());
-                restored.unavailable_reason = None;
-                store
-                    .refresh_discovered_profile(&restored)
-                    .map_err(String::from)?;
-                refreshed_count += 1;
-            }
-        }
+        // Temporary loss of a fingerprint must never erase saved keys or snapshots.
+        let message = discovery::check_home_path(&profile.home_path())
+            .err()
+            .unwrap_or_else(|| "配置目录不可用，请重新检测".into());
+        store
+            .mark_profile_unavailable(&profile.id, &message, &checked_at)
+            .map_err(String::from)?;
+        issues.push(ProfileIssue {
+            profile_id: profile.id.clone(),
+            message,
+        });
+        unavailable_count += 1;
     }
     Ok(DiscoveryReport {
         candidates_scanned: scan.candidates_scanned,
         discovered_count,
         added_count,
         refreshed_count,
-        removed_count,
+        removed_count: 0,
+        issues,
         unavailable_count,
         profiles: store.list_selectable_profiles().map_err(String::from)?,
     })
 }
 
-fn remove_owned_snapshot(data_dir: &Path, snapshot_path: &Path) {
-    let snapshot_root = data_dir.join("auth-snapshots");
-    if !snapshot_path.starts_with(&snapshot_root) {
-        return;
-    }
-    let _ = fs::remove_file(snapshot_path);
-    if let Some(parent) = snapshot_path.parent() {
-        let _ = fs::remove_dir(parent);
-    }
-}
-
 pub fn run() {
     let data_dir = portable::resolve_data_dir()
         .unwrap_or_else(|error| panic!("failed to initialize portable storage: {error}"));
-    let store = Store::open(&data_dir)
-        .unwrap_or_else(|error| panic!("failed to open local database: {error}"));
-    if let Err(error) = provider_config::recover_transactions(&data_dir, &store) {
-        eprintln!("failed to recover provider switch transaction: {error}");
-    }
-    if let Err(error) = discover_and_register(&data_dir, &store) {
-        eprintln!("failed to discover local profiles: {error}");
-    }
-    if let Err(error) = provider_config::poll_official_snapshots(&data_dir) {
-        eprintln!("failed to capture initial official auth snapshot: {error}");
-    }
-    provider_config::start_official_snapshot_watcher(data_dir.clone());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -781,8 +459,9 @@ pub fn run() {
         })
         .manage(AppContext {
             data_dir,
-            store: Mutex::new(store),
-            provider_scan_cache: Arc::new(Mutex::new(HashMap::new())),
+            store: OnceLock::new(),
+            snapshot_watcher: OnceLock::new(),
+            provider_scan_cache: Mutex::default(),
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
@@ -792,23 +471,12 @@ pub fn run() {
             provider_config_reveal_key,
             provider_config_save,
             provider_switch,
-            scan_sessions,
             provider_workspace,
-            archive_cleanup_preview,
-            archive_cleanup_execute,
-            invalid_child_cleanup_preview,
-            invalid_child_cleanup_execute,
-            replication_preview,
-            replication_execute,
-            replication_migrate,
+            provider_session_stats,
             restart_codex_client,
             mcp::ensure_image_mcp,
             mcp::refresh_image_mcp_if_installed,
             mcp::repair_image_mcp,
-            replication_sync_preview,
-            replication_sync_updates,
-            replication_history,
-            replication_cleanup_orphans,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ChatGPT relay tool")
@@ -828,12 +496,36 @@ pub fn run() {
 }
 
 #[cfg(test)]
+fn link_test_directory(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+            .env("TEST_LINK", link)
+            .env("TEST_TARGET", target)
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    assert!(discovery::is_link_or_reparse(
+        &fs::symlink_metadata(link).unwrap()
+    ));
+}
+
+#[cfg(test)]
 mod workspace_tests {
     use super::*;
 
-    fn scan(data: &Path, store: &Store, fallback: Option<&Path>) -> Vec<models::Profile> {
+    fn scan(_data: &Path, store: &Store, fallback: Option<&Path>) -> Vec<models::Profile> {
         register_discovery(
-            data,
             store,
             store.list_profiles().unwrap(),
             discovery::DiscoveryScan {
@@ -854,10 +546,7 @@ mod workspace_tests {
         let store = Store::open(data).unwrap();
         let mut profile = scan(data, &store, Some(&home)).pop().unwrap();
         for first_use in [true, false] {
-            prepare_workspace(&store, &mut profile).unwrap();
-            let workspace = replication::provider_scan_from_snapshots(&profile, &[], Vec::new())
-                .unwrap()
-                .workspace(None);
+            let workspace = profiles::workspace(&store, &profile).unwrap();
             assert_eq!(workspace.provider_buckets.len(), 1);
             let official = &workspace.provider_buckets[0];
             assert_eq!(official.provider_id, "openai");
@@ -906,9 +595,15 @@ mod workspace_tests {
         }
         drop(store);
         let store = Store::open(data).unwrap();
-        let mut reloaded = scan(data, &store, Some(&home)).pop().unwrap();
+        let reloaded = scan(data, &store, Some(&home)).pop().unwrap();
         assert_eq!(reloaded.id, pending.id);
-        assert_eq!(prepare_workspace(&store, &mut reloaded).unwrap().len(), 2);
+        assert_eq!(
+            profiles::workspace(&store, &reloaded)
+                .unwrap()
+                .provider_buckets
+                .len(),
+            3
+        );
         provider_config::poll_official_snapshots(data).unwrap();
         assert!(!home.exists());
         provider_config::switch(data, &store, &pending.id, "relay").unwrap();
@@ -916,15 +611,12 @@ mod workspace_tests {
         assert!(!fs::read_to_string(home.join("config.toml"))
             .unwrap()
             .contains("draft"));
-        let mut active = scan(data, &store, None).pop().unwrap();
+        let active = scan(data, &store, None).pop().unwrap();
         assert_eq!(active.discovery_state, "active");
         assert_eq!(active.id, pending.id);
         assert_eq!(active.provider_id, "relay");
-        let configured = prepare_workspace(&store, &mut active).unwrap();
-        assert!(configured.contains("draft"));
-        let workspace = replication::provider_scan_from_snapshots(&active, &[], Vec::new())
-            .unwrap()
-            .workspace(None);
+        let workspace = profiles::workspace(&store, &active).unwrap();
+        assert_eq!(workspace.provider_buckets.len(), 3);
         assert!(workspace
             .provider_buckets
             .iter()

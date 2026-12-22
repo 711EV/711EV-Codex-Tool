@@ -1,13 +1,12 @@
 use std::path::Path;
 
+#[cfg(test)]
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{
-    DiscoveredConfigProfile, DiscoveredProvider, Profile, ProfileKind, ReplicaMapping,
-};
+use crate::models::{DiscoveredConfigProfile, DiscoveredProvider, Profile, ProfileKind};
 
 #[derive(Debug, Clone)]
 pub struct ProviderConfigRow {
@@ -365,125 +364,10 @@ impl Store {
     ) -> AppResult<()> {
         self.connection.execute(
             "UPDATE profiles SET discovery_state = 'unavailable',
-             last_seen_at = last_seen_at, unavailable_reason = ?2, updated_at = ?3
+             unavailable_reason = ?2, updated_at = ?3
              WHERE id = ?1",
             params![profile_id, reason, checked_at],
         )?;
-        Ok(())
-    }
-
-    /// Removes only tool-owned index rows. The returned snapshot path may be
-    /// deleted by the caller after it has been validated against data_dir.
-    pub fn remove_profile_index(&self, profile_id: &str) -> AppResult<Option<String>> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let snapshot_path = transaction
-            .query_row(
-                "SELECT snapshot_path FROM official_auth_snapshots WHERE profile_id = ?1",
-                [profile_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        transaction.execute(
-            "DELETE FROM provider_thread_replicas WHERE profile_id = ?1",
-            [profile_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM provider_configurations WHERE profile_id = ?1",
-            [profile_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM official_auth_snapshots WHERE profile_id = ?1",
-            [profile_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM provider_switch_transactions WHERE profile_id = ?1 AND phase = 'complete'",
-            [profile_id],
-        )?;
-        transaction.execute("DELETE FROM profiles WHERE id = ?1", [profile_id])?;
-        transaction.commit()?;
-        Ok(snapshot_path)
-    }
-
-    pub fn list_replicas(&self, profile_id: &str) -> AppResult<Vec<ReplicaMapping>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, profile_id, source_thread_id, source_provider_id,
-                    target_provider_id, replica_thread_id, source_sha256, replica_sha256,
-                    status, created_at, verified_at, deleted_at
-             FROM provider_thread_replicas
-             WHERE profile_id = ?1 ORDER BY created_at DESC",
-        )?;
-        let rows = statement.query_map([profile_id], row_to_replica)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
-    }
-
-    pub fn save_replica(&self, mapping: &ReplicaMapping) -> AppResult<()> {
-        self.connection.execute(
-            "INSERT INTO provider_thread_replicas
-             (id, profile_id, source_thread_id, source_provider_id, target_provider_id,
-              replica_thread_id, source_sha256, replica_sha256, status, created_at,
-              verified_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(profile_id, source_thread_id, target_provider_id) DO UPDATE SET
-              replica_thread_id = excluded.replica_thread_id,
-              source_sha256 = excluded.source_sha256,
-              replica_sha256 = excluded.replica_sha256,
-              status = excluded.status,
-              verified_at = excluded.verified_at,
-              deleted_at = excluded.deleted_at",
-            params![
-                mapping.id,
-                mapping.profile_id,
-                mapping.source_thread_id,
-                mapping.source_provider_id,
-                mapping.target_provider_id,
-                mapping.replica_thread_id,
-                mapping.source_sha256,
-                mapping.replica_sha256,
-                mapping.status,
-                mapping.created_at,
-                mapping.verified_at,
-                mapping.deleted_at,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn update_replica_hashes(
-        &self,
-        mapping_id: &str,
-        source_sha256: &str,
-        replica_sha256: &str,
-    ) -> AppResult<()> {
-        let updated = self.connection.execute(
-            "UPDATE provider_thread_replicas
-             SET source_sha256 = ?2, replica_sha256 = ?3, verified_at = ?4
-             WHERE id = ?1 AND status = 'verified' AND deleted_at IS NULL",
-            params![
-                mapping_id,
-                source_sha256,
-                replica_sha256,
-                Utc::now().to_rfc3339()
-            ],
-        )?;
-        if updated != 1 {
-            return Err(AppError::Message(
-                "replica mapping is no longer available for hash update".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn mark_replica_deleted(&self, mapping_id: &str) -> AppResult<()> {
-        let updated = self.connection.execute(
-            "UPDATE provider_thread_replicas
-             SET status = 'deleted', deleted_at = ?2 WHERE id = ?1",
-            params![mapping_id, Utc::now().to_rfc3339()],
-        )?;
-        if updated != 1 {
-            return Err(AppError::Message(
-                "replica mapping is no longer available for deletion".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -532,14 +416,13 @@ impl Store {
         }
     }
 
-    pub fn list_provider_configs(&self, profile_id: &str) -> AppResult<Vec<ProviderConfigRow>> {
-        let mut statement = self.connection.prepare(
-            "SELECT profile_id, provider_id, base_url, requires_openai_auth,
-                    api_key, managed_by_tool, created_at, updated_at
-             FROM provider_configurations WHERE profile_id = ?1 ORDER BY provider_id COLLATE NOCASE",
-        )?;
-        let rows = statement.query_map([profile_id], row_to_provider_config)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    // A malformed URL or key affects just its detail request, never the list.
+    pub fn list_provider_ids(&self, profile_id: &str) -> AppResult<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT provider_id FROM provider_configurations WHERE profile_id = ?1")?;
+        let rows = statement.query_map([profile_id], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn save_official_snapshot(&self, value: &OfficialSnapshotRow) -> AppResult<()> {
@@ -625,15 +508,45 @@ impl Store {
         Ok(())
     }
 
-    pub fn list_pending_switch_transactions(&self) -> AppResult<Vec<ProviderSwitchTransactionRow>> {
+    pub fn retry_without_rules(&self, id: &str) -> AppResult<()> {
+        let count = self.connection.execute(
+            "UPDATE provider_switch_transactions SET agents_change_json = NULL, phase = 'prepared'
+             WHERE id = ?1 AND phase = 'auth_committed' AND agents_change_json IS NOT NULL",
+            [id],
+        )?;
+        if count != 1 {
+            return Err(AppError::Message("切换事务已变化，无法重试".into()));
+        }
+        Ok(())
+    }
+
+    pub fn pending_profile_ids(&self) -> AppResult<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT profile_id FROM provider_switch_transactions WHERE phase != 'complete'",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn has_pending_switch(&self, profile_id: &str) -> AppResult<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_switch_transactions WHERE profile_id = ?1 AND phase != 'complete')",
+            [profile_id], |row| row.get(0),
+        )?)
+    }
+
+    pub fn pending_switches(
+        &self,
+        profile_id: &str,
+    ) -> AppResult<Vec<ProviderSwitchTransactionRow>> {
         let mut statement = self.connection.prepare(
             "SELECT id, profile_id, provider_id, codex_home, config_backup_path,
                     auth_backup_path, auth_existed, config_existed, config_candidate_path, auth_candidate_path,
                     auth_target_exists, expected_config_sha256, expected_auth_sha256, phase,
                     created_at, agents_change_json
-             FROM provider_switch_transactions WHERE phase != 'complete'",
+             FROM provider_switch_transactions WHERE phase != 'complete' AND profile_id = ?1 ORDER BY created_at",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([profile_id], |row| {
             Ok(ProviderSwitchTransactionRow {
                 id: row.get(0)?,
                 profile_id: row.get(1)?,
@@ -704,23 +617,6 @@ fn json_column<T: serde::de::DeserializeOwned>(row: &rusqlite::Row<'_>, index: u
         .ok()
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default()
-}
-
-fn row_to_replica(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReplicaMapping> {
-    Ok(ReplicaMapping {
-        id: row.get(0)?,
-        profile_id: row.get(1)?,
-        source_thread_id: row.get(2)?,
-        source_provider_id: row.get(3)?,
-        target_provider_id: row.get(4)?,
-        replica_thread_id: row.get(5)?,
-        source_sha256: row.get(6)?,
-        replica_sha256: row.get(7)?,
-        status: row.get(8)?,
-        created_at: row.get(9)?,
-        verified_at: row.get(10)?,
-        deleted_at: row.get(11)?,
-    })
 }
 
 fn row_to_provider_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderConfigRow> {
@@ -883,37 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_both_replica_baseline_hashes_after_in_place_sync() {
-        let temp = TempDir::new().unwrap();
-        let store = Store::open(temp.path()).unwrap();
-        store
-            .save_replica(&ReplicaMapping {
-                id: "mapping".into(),
-                profile_id: "profile".into(),
-                source_thread_id: "source".into(),
-                source_provider_id: "openai".into(),
-                target_provider_id: "relay".into(),
-                replica_thread_id: "replica".into(),
-                source_sha256: "source-old".into(),
-                replica_sha256: "replica-old".into(),
-                status: "verified".into(),
-                created_at: Utc::now().to_rfc3339(),
-                verified_at: Some(Utc::now().to_rfc3339()),
-                deleted_at: None,
-            })
-            .unwrap();
-
-        store
-            .update_replica_hashes("mapping", "source-new", "replica-new")
-            .unwrap();
-        let mapping = store.list_replicas("profile").unwrap().remove(0);
-
-        assert_eq!(mapping.source_sha256, "source-new");
-        assert_eq!(mapping.replica_sha256, "replica-new");
-    }
-
-    #[test]
-    fn removes_only_tool_indexes_for_an_invalid_profile() {
+    fn unavailable_profile_preserves_drafts_and_snapshot() {
         let temp = TempDir::new().unwrap();
         let store = Store::open(temp.path()).unwrap();
         let home = temp.path().join("codex");
@@ -946,7 +812,7 @@ mod tests {
                 api_key: "sk-test".into(),
                 managed_by_tool: true,
                 created_at: timestamp.clone(),
-                updated_at: timestamp,
+                updated_at: timestamp.clone(),
             })
             .unwrap();
         let snapshot_path = temp.path().join("auth-snapshots/hash/auth.json");
@@ -962,18 +828,71 @@ mod tests {
             })
             .unwrap();
 
-        let returned_snapshot = store.remove_profile_index("profile").unwrap();
-
-        assert_eq!(
-            returned_snapshot.as_deref(),
-            Some(snapshot_path.to_str().unwrap())
-        );
-        assert!(store.get_profile("profile").is_err());
+        store
+            .mark_profile_unavailable("profile", "unavailable", &timestamp)
+            .unwrap();
+        assert!(store.list_selectable_profiles().unwrap().is_empty());
         assert!(store
             .get_provider_config("profile", "relay")
             .unwrap()
-            .is_none());
-        assert!(store.get_official_snapshot("profile").unwrap().is_none());
+            .is_some());
+        assert!(store.get_official_snapshot("profile").unwrap().is_some());
         assert!(snapshot_path.is_file());
+    }
+
+    #[test]
+    fn workspace_and_stats_do_not_read_keys_or_modify_existing_replica_rows() {
+        use crate::{discovery, profiles, provider_config, sessions};
+        use std::fs;
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::write(home.join("sessions/rollout-only-history.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"old","model_provider":"history","source":"cli"}}"#).unwrap();
+        fs::write(home.join("config.toml"),
+            "model_provider='Zed'\n[model_providers.OpenAI]\n[model_providers.apple]\n[model_providers.Zed]\n").unwrap();
+        fs::write(home.join("unused.config.toml"), "model_provider='unused'").unwrap();
+        let profile = profiles::from_discovery(discovery::describe_home(home, "test"));
+        let store = Store::open(temp.path()).unwrap();
+        store.insert_profile(&profile).unwrap();
+        store.connection.execute(
+            "INSERT INTO provider_thread_replicas VALUES ('legacy',?1,'old','history','openai','other','abc','def','active','created','checked',NULL)",
+            [&profile.id]).unwrap();
+        store.connection.execute(
+            "INSERT INTO provider_configurations VALUES (?1,'Broken','https://example.invalid',1,x'FF',1,'time','time')",
+            [&profile.id]).unwrap();
+        store.connection.execute(
+            "INSERT INTO provider_configurations VALUES (?1,'OPENAI','https://example.invalid',1,'test',1,'time','time')",
+            [&profile.id]).unwrap();
+        let before = store.connection.total_changes();
+        let mut cache = sessions::IncrementalSessionCache::default();
+        for _ in 0..2 {
+            let workspace = profiles::workspace(&store, &profile).unwrap();
+            let list: Vec<_> = workspace
+                .provider_buckets
+                .iter()
+                .map(|b| (b.provider_id.as_str(), b.is_current, b.configured))
+                .collect();
+            assert_eq!(
+                list,
+                [
+                    ("openai", false, true),
+                    ("Zed", true, false),
+                    ("apple", false, false),
+                    ("Broken", false, true)
+                ]
+            );
+            assert!(provider_config::read(temp.path(), &store, &profile.id, "Broken").is_err());
+            assert!(provider_config::read(temp.path(), &store, &profile.id, "openai").is_ok());
+            let stats = sessions::statistics(&profile, workspace, &mut cache);
+            let json = serde_json::to_value(stats).unwrap();
+            assert!(json["providers"].get("history").is_none());
+            assert_eq!(json["providers"]["openai"]["activeRootThreadCount"], 0);
+        }
+        assert_eq!(store.connection.total_changes(), before);
+        let count: i64 = store.connection.query_row(
+            "SELECT count(*) FROM provider_thread_replicas WHERE id='legacy' AND status='active' AND verified_at='checked' AND deleted_at IS NULL",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 }

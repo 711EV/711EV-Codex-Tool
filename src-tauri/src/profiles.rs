@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -5,7 +7,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::discovery::DiscoveredInstance;
-use crate::models::Profile;
+use crate::models::{Profile, ProviderBucket, ProviderWorkspaceSnapshot};
+use crate::store::Store;
 
 pub fn from_discovery(instance: DiscoveredInstance) -> Profile {
     let timestamp = Utc::now().to_rfc3339();
@@ -27,54 +30,64 @@ pub fn from_discovery(instance: DiscoveredInstance) -> Profile {
     }
 }
 
-pub fn read_provider(home: &Path, fallback: &str) -> String {
-    let Ok(content) = fs::read_to_string(home.join("config.toml")) else {
-        return fallback.to_string();
-    };
-    let Ok(value) = content
-        .trim_start_matches('\u{feff}')
-        .parse::<toml::Value>()
-    else {
-        return fallback.to_string();
-    };
-    let root_provider = value
-        .get("model_provider")
-        .and_then(toml::Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(fallback);
-    let Some(selected_profile) = value
-        .get("profile")
-        .and_then(toml::Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return root_provider.to_string();
-    };
-    let inline_provider = value
-        .get("profiles")
-        .and_then(toml::Value::as_table)
-        .and_then(|profiles| profiles.get(selected_profile))
-        .and_then(|profile| profile.get("model_provider"))
-        .and_then(toml::Value::as_str)
-        .filter(|value| !value.trim().is_empty());
-    if selected_profile.chars().all(valid_provider_character) {
-        let named_path = home.join(format!("{selected_profile}.config.toml"));
-        if let Ok(named_content) = fs::read_to_string(named_path) {
-            if let Ok(named) = named_content.parse::<toml::Value>() {
-                if let Some(provider) = named
-                    .get("model_provider")
-                    .and_then(toml::Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    return provider.to_string();
-                }
-            }
-        }
+pub fn provider_id(id: &str) -> &str {
+    if id.eq_ignore_ascii_case("openai") {
+        "openai"
+    } else {
+        id
     }
-    inline_provider.unwrap_or(root_provider).to_string()
 }
 
-fn valid_provider_character(value: char) -> bool {
-    value.is_ascii_alphanumeric() || matches!(value, '.' | '-' | '_')
+/// Only configured or explicitly selected IDs belong in the workspace. A rollout
+/// cannot create a provider, including when the configured list is empty.
+pub fn workspace(store: &Store, profile: &Profile) -> Result<ProviderWorkspaceSnapshot, String> {
+    let home = profile.home_path();
+    crate::discovery::check_profile_root(profile)?;
+    let disk = crate::discovery::describe_home(home.clone(), "当前配置");
+    let configured = store
+        .list_provider_ids(&profile.id)
+        .map_err(String::from)?
+        .into_iter()
+        .map(|id| provider_id(&id).to_owned())
+        .collect::<HashSet<_>>();
+    let main_path = disk.home.join("config.toml");
+    let safe_config = crate::discovery::check_file(&main_path).is_ok();
+    let missing = safe_config && matches!(main_path.try_exists(), Ok(false));
+    let current = if missing {
+        provider_id(&profile.provider_id)
+    } else {
+        provider_id(&disk.provider_id)
+    };
+    let mut ids = configured.clone();
+    ids.insert("openai".into());
+    for entry in &disk.providers {
+        if (entry.active || Path::new(&entry.source_file) == main_path)
+            && !entry.id.trim().is_empty()
+        {
+            ids.insert(provider_id(&entry.id).to_string());
+        }
+    }
+    let has_current = profile.discovery_state == "active"
+        && safe_config
+        && (missing || crate::discovery::read_toml(&main_path).is_some());
+    let mut provider_buckets = ids
+        .into_iter()
+        .map(|id| ProviderBucket {
+            profile_id: profile.id.clone(),
+            is_current: has_current && current == id,
+            configured: id == "openai" || configured.contains(&id),
+            provider_id: id,
+        })
+        .collect::<Vec<_>>();
+    provider_buckets.sort_by_cached_key(|b| {
+        (
+            b.provider_id != "openai",
+            !b.is_current,
+            b.provider_id.to_lowercase(),
+            b.provider_id.clone(),
+        )
+    });
+    Ok(ProviderWorkspaceSnapshot { provider_buckets })
 }
 
 #[cfg(test)]
@@ -94,6 +107,9 @@ mod tests {
             "model_provider = \"relay\"\n",
         )
         .unwrap();
-        assert_eq!(read_provider(temp.path(), "fallback"), "relay");
+        assert_eq!(
+            crate::discovery::describe_home(temp.path().to_owned(), "test").provider_id,
+            "relay"
+        );
     }
 }

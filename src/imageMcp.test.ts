@@ -163,7 +163,7 @@ describe("image MCP integration", () => {
     expect(tooltip.attributes("aria-describedby")).toBe(tooltip.get('[role="tooltip"]').attributes("id"));
     await button.trigger("click");
     expect(imageMcpService.ensureInstalled).not.toHaveBeenCalled();
-    await workspace.selectProvider(workspace.providerBuckets.find((provider) => !provider.isCurrent)!.providerId);
+    await workspace.refreshProviders(workspace.providerBuckets.find((provider) => !provider.isCurrent)!.providerId);
     await flushPromises();
     expect(button.attributes("disabled")).toBeDefined();
   });
