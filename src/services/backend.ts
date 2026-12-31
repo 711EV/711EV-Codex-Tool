@@ -12,6 +12,8 @@ import type {
   ProviderWorkspaceSnapshot,
 } from "../types";
 
+export const default711EvBaseUrl = "https://ai-cn.711ev.com/v1";
+
 const now = new Date().toISOString();
 const demoProfiles: Profile[] = [
   {
@@ -122,7 +124,7 @@ export const backend = {
       return [{
         id: "711ev",
         fixedProviderId: "711EV",
-        fixedBaseUrl: "https://ai.711ev.com/v1",
+        fixedBaseUrl: default711EvBaseUrl,
       }];
     }
     return invoke<ProviderConfigTemplate[]>("provider_config_templates");
@@ -135,7 +137,7 @@ export const backend = {
       return {
         profileId,
         providerId,
-        baseUrl: isOfficial ? null : providerId === "711EV" ? "https://ai.711ev.com/v1" : "https://api.example.com/v1",
+        baseUrl: isOfficial ? null : providerId === "711EV" ? default711EvBaseUrl : "https://api.example.com/v1",
         envKey: null,
         requiresOpenaiAuth: isOfficial ? null : true,
         experimentalBearerTokenPresent: !isOfficial,

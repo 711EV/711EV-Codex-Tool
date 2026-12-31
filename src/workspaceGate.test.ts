@@ -565,7 +565,7 @@ describe("provider form guards", () => {
     await wrapper.get(".provider-config-modal .primary-button").trigger("click");
     await flushPromises();
     expect(backend.providerConfigSave).toHaveBeenCalledWith(expect.objectContaining({
-      profileId: workspace.activeProfileId, providerId: "711EV", baseUrl: "https://ai.711ev.com/v1", template: "711ev",
+      profileId: workspace.activeProfileId, providerId: "711EV", baseUrl: "https://ai-cn.711ev.com/v1", template: "711ev",
     }));
     expect(wrapper.text()).not.toContain("请填写供应商名称");
   });

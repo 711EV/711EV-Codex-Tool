@@ -31,7 +31,7 @@ use crate::store::{
 
 const OFFICIAL_ID: &str = "openai";
 const SEVEN_ELEVEN_ID: &str = "711EV";
-const SEVEN_ELEVEN_URL: &str = "https://ai.711ev.com/v1";
+const SEVEN_ELEVEN_URL: &str = "https://ai-cn.711ev.com/v1";
 const RESPONSES_WIRE_API: &str = "responses";
 const FILE_AUTH_STORE: &str = "file";
 const DEFAULT_SERVICE_TIER: &str = "fast";
@@ -1912,7 +1912,7 @@ mod tests {
 
         capture_official_snapshot_locked(&data_dir, &store, &store.get_profile("profile").unwrap())
             .unwrap();
-        save(
+        let saved = save(
             &data_dir,
             &store,
             ProviderConfigInput {
@@ -1924,6 +1924,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            saved.base_url.as_deref(),
+            Some("https://ai-cn.711ev.com/v1")
+        );
+        assert_eq!(templates()[0].fixed_base_url, "https://ai-cn.711ev.com/v1");
         let added = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(added.contains("model_provider = \"openai\""));
         let added_config = added.parse::<toml::Value>().unwrap();
@@ -1933,6 +1938,7 @@ mod tests {
         switch(&data_dir, &store, "profile", "711EV").unwrap();
         let relay = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(relay.contains("model_provider = \"711EV\""));
+        assert!(relay.contains("base_url = \"https://ai-cn.711ev.com/v1\""));
         assert!(relay.contains("experimental_bearer_token = \"sk-test-provider-key\""));
         assert!(relay.contains("[mcp.keep]"));
         let relay_auth: JsonValue =
@@ -2200,6 +2206,67 @@ mod tests {
         .into();
         store.upsert_provider_config(&pending).unwrap();
         (temp, data, home, store)
+    }
+
+    #[test]
+    fn reopening_preserves_an_existing_711ev_address() {
+        let (_temp, data, home, store) = image_switch_fixture(true, false);
+        let mut row = test_provider_row("profile", "711EV", "test-key");
+        row.base_url = "https://ai.711ev.com/v1".into();
+        store.upsert_provider_config(&row).unwrap();
+        switch(&data, &store, "profile", "711EV").unwrap();
+        let before = fs::read(home.join("config.toml")).unwrap();
+        drop(store);
+
+        let store = Store::open(&data).unwrap();
+        let saved = read(&data, &store, "profile", "711EV").unwrap();
+        assert_eq!(saved.base_url.as_deref(), Some("https://ai.711ev.com/v1"));
+        assert!(!saved.has_pending_changes);
+        assert_eq!(fs::read(home.join("config.toml")).unwrap(), before);
+    }
+
+    #[test]
+    fn switching_between_711ev_routes_keeps_image_configuration() {
+        let (_temp, data, home, store) = image_switch_fixture(true, false);
+        let agents_before = fs::read(home.join("AGENTS.md")).unwrap();
+        let executable = home.join("image-mcp.exe");
+        // Start on the legacy route, then switch providers and edit the active provider.
+        for (id, url) in [
+            ("direct", SEVEN_ELEVEN_URL),
+            ("711EV", SEVEN_ELEVEN_URL),
+            ("711EV", "https://ai.711ev.com/v1"),
+            ("711EV", SEVEN_ELEVEN_URL),
+        ] {
+            save(
+                &data,
+                &store,
+                ProviderConfigInput {
+                    profile_id: "profile".into(),
+                    provider_id: id.into(),
+                    base_url: Some(url.into()),
+                    api_key: Some("test-key".into()),
+                    template: Some("711ev".into()),
+                },
+            )
+            .unwrap();
+            switch(&data, &store, "profile", id).unwrap();
+            let config = crate::discovery::read_toml(&home.join("config.toml")).unwrap();
+            assert_eq!(
+                config["model_providers"][id]["base_url"].as_str(),
+                Some(url)
+            );
+            assert_eq!(fs::read(home.join("AGENTS.md")).unwrap(), agents_before);
+            assert_eq!(
+                mcp_configuration::inspect(&home, &executable).unwrap(),
+                (true, true)
+            );
+        }
+
+        switch(&data, &store, "profile", "second").unwrap();
+        assert_eq!(
+            mcp_configuration::inspect(&home, &executable).unwrap(),
+            (false, false)
+        );
     }
 
     #[test]

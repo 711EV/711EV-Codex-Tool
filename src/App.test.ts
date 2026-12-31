@@ -114,6 +114,15 @@ describe("portrait ChatGPT relay workspace", () => {
     }
   });
 
+  it("opens the relay website on the original domain", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const wrapper = await mountApp();
+    await wrapper.get('[aria-label="打开 711EV 中转站"]').trigger("click");
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith("https://ai.711ev.com/", "_blank", "noopener,noreferrer");
+    wrapper.unmount();
+  });
+
   it("supports the 711EV add preset and saves the provider draft", async () => {
     const save = vi.spyOn(backend, "providerConfigSave");
     const wrapper = await mountApp();
@@ -125,7 +134,7 @@ describe("portrait ChatGPT relay workspace", () => {
     expect(preset.attributes("aria-checked")).toBe("true");
     expect((modal.findAll("input")[0].element as HTMLInputElement).value).toBe("711EV");
     expect((modal.findAll("input")[1].element as HTMLInputElement).value)
-      .toBe("https://ai.711ev.com/v1");
+      .toBe("https://ai-cn.711ev.com/v1");
     await modal.findAll("input")[0].setValue("custom-new");
     await modal.findAll("input")[1].setValue("https://relay.example/v1");
     await modal.find('input[type="password"]').setValue("sk-test");

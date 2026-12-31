@@ -131,9 +131,7 @@ async fn run(
             if matches!(operation, Operation::Refresh) {
                 return Ok(Some(status(false, false)));
             }
-            return Err(AppError::Message(
-                "生图功能仅支持当前 API 地址包含 ai.711ev.com 的中转供应商".into(),
-            ));
+            return Err(AppError::Message("生图功能仅支持711EV中转供应商".into()));
         }
         let contents = resource_contents(&app, &target)?;
         let inspection = (|| -> AppResult<(bool, bool, bool)> {

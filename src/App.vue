@@ -10,7 +10,7 @@ import ModalDialog from "./components/ModalDialog.vue";
 import WorkspaceGate from "./components/WorkspaceGate.vue";
 import OpenAILogo from "./components/OpenAILogo.vue";
 import { appUpdater } from "./services/appUpdater";
-import { backend } from "./services/backend";
+import { backend, default711EvBaseUrl } from "./services/backend";
 import { useImageMcp } from "./composables/useImageMcp";
 import { useWorkspaceStore } from "./stores/workspace";
 import { useMessageStore, type MessageTone } from "./stores/messages";
@@ -232,7 +232,7 @@ function toggle711EvPreset() {
   configDraft.value.template = configUse711Ev.value ? "711ev" : "other";
   if (configUse711Ev.value) {
     configDraft.value.providerId = "711EV";
-    configDraft.value.baseUrl = "https://ai.711ev.com/v1";
+    configDraft.value.baseUrl = default711EvBaseUrl;
   } else {
     configDraft.value.providerId = "";
     configDraft.value.baseUrl = "";

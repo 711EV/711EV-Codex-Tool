@@ -1,6 +1,6 @@
 [package]
 name = "codex-local-sync"
-version = "1.2.6"
+version = "1.2.7"
 description = "Portable ChatGPT provider configuration and read-only Codex session statistics"
 authors = ["Codex Local Sync contributors"]
 edition = "2021"

@@ -38,7 +38,14 @@ pub(crate) fn document_is_eligible(document: &DocumentMut) -> bool {
         .and_then(Item::as_table_like)
         .and_then(|provider| provider.get("base_url"))
         .and_then(Item::as_str)
-        .is_some_and(|url| url.to_ascii_lowercase().contains("ai.711ev.com"))
+        .is_some_and(|url| {
+            // Keep legacy substring matching, but the direct route only serves /v1.
+            url.to_ascii_lowercase().contains("ai.711ev.com")
+                || url
+                    .trim_end_matches('/')
+                    .strip_suffix("/v1")
+                    .is_some_and(|origin| origin.eq_ignore_ascii_case("https://ai-cn.711ev.com"))
+        })
 }
 
 pub fn remove_image_configuration(config: &[u8]) -> Result<Vec<u8>, String> {
@@ -480,18 +487,55 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_uses_only_the_applied_provider_and_literal_case_insensitive_match() {
+    fn both_711ev_routes_allow_image_setup_and_rule_repair() {
+        for url in ["https://ai.711ev.com/v1", "https://ai-cn.711ev.com/v1"] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let executable = home.join("image-mcp.exe");
+            let config = home.join("config.toml");
+            let agents = home.join("AGENTS.md");
+            fs::write(
+                &config,
+                format!("model_provider = 'relay'\n[model_providers.relay]\nbase_url = '{url}'\n"),
+            )
+            .unwrap();
+            assert!(provider_is_eligible(&fs::read(&config).unwrap()).unwrap());
+            configure(home, &executable).unwrap();
+            assert_eq!(inspect(home, &executable).unwrap(), (true, true));
+
+            fs::remove_file(&agents).unwrap();
+            assert_eq!(inspect(home, &executable).unwrap(), (true, false));
+            assert!(provider_is_eligible(&fs::read(&config).unwrap()).unwrap());
+            configure(home, &executable).unwrap();
+            assert_eq!(inspect(home, &executable).unwrap(), (true, true));
+        }
+    }
+
+    #[test]
+    fn eligibility_checks_the_applied_provider_for_legacy_and_direct_routes() {
         for (provider, url, expected) in [
             ("one", "https://ai.711ev.com/v1", true),
             ("two", "https://AI.711EV.COM/other", true),
             ("custom", "https://proxy.example/ai.711ev.com", true),
+            ("one", "https://ai-cn.711ev.com/v1", true),
+            ("two", "https://AI-CN.711EV.COM/v1/", true),
+            ("one", "https://ai-cn.711ev.com/", false),
+            ("one", "https://ai-cn.711ev.com/other", false),
+            ("one", "https://ai-cn.711ev.com/V1", false),
+            ("one", "http://ai-cn.711ev.com/v1", false),
+            ("custom", "https://proxy.example/ai-cn.711ev.com/v1", false),
+            ("openai", "https://ai-cn.711ev.com/v1", false),
             ("one", "https://example.com/v1", false),
             ("one", "", false),
             ("openai", "https://ai.711ev.com/v1", false),
             ("OpenAI", "https://ai.711ev.com/v1", false),
         ] {
             let config = format!("model_provider = '{provider}'\n[model_providers.{provider}]\nbase_url = '{url}'\n[model_providers.unselected]\nbase_url = 'https://ai.711ev.com/v1'\n");
-            assert_eq!(provider_is_eligible(config.as_bytes()).unwrap(), expected);
+            assert_eq!(
+                provider_is_eligible(config.as_bytes()).unwrap(),
+                expected,
+                "{provider} {url}"
+            );
         }
         assert!(!provider_is_eligible(b"model_provider = 'missing'\n").unwrap());
         assert!(!provider_is_eligible(b"").unwrap());
