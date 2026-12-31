@@ -1,6 +1,6 @@
 [package]
 name = "codex-local-sync"
-version = "1.2.7"
+version = "1.2.8"
 description = "Portable ChatGPT provider configuration and read-only Codex session statistics"
 authors = ["Codex Local Sync contributors"]
 edition = "2021"
@@ -31,6 +31,8 @@ thiserror = "2"
 libc = "0.2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
+# Enable OS proxy discovery on the same reqwest client used by the updater.
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
 tauri-plugin-process = "2"
 
 [target.'cfg(windows)'.dependencies]

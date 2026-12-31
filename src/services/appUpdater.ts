@@ -33,26 +33,38 @@ export const appUpdater = {
 
     let totalBytes: number | null = null;
     let downloadedBytes = 0;
+    let finished = false;
     const report = (event: DownloadEvent) => {
+      if (finished) return;
       if (event.event === "Started") {
-        totalBytes = event.data.contentLength ?? null;
-        downloadedBytes = 0;
+        const size = event.data.contentLength;
+        totalBytes = size && size > 0 ? size : null;
       } else if (event.event === "Progress") {
         downloadedBytes += event.data.chunkLength;
+      } else {
+        // Finished precedes signature verification and the native installer.
+        finished = true;
       }
       onProgress({
+        phase: finished ? "installing" : "downloading",
         downloadedBytes,
         totalBytes,
-        percent: totalBytes && totalBytes > 0
-          ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+        percent: totalBytes !== null
+          ? Math.min(100, Math.floor(downloadedBytes * 100 / totalBytes))
           : null,
       });
     };
 
-    await update.downloadAndInstall(report, { timeout: 120_000 });
+    try {
+      await update.downloadAndInstall(report, { timeout: 120_000 });
+    } finally {
+      // The IPC channel may still deliver events after a failed attempt.
+      finished = true;
+    }
     pendingUpdate = null;
-    await relaunch();
   },
+
+  relaunch,
 
   async clear(): Promise<void> {
     if (!pendingUpdate) return;

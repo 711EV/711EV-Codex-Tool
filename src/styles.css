@@ -1784,8 +1784,10 @@ select:focus,
   justify-content: flex-end;
 }
 
-.application-update-modal {
-  width: min(520px, 100%);
+.modal-dialog.application-update-modal {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .application-update-versions {
@@ -1804,6 +1806,7 @@ select:focus,
 }
 
 .application-update-notes {
+  min-height: 0;
   max-height: 150px;
   margin: 0 18px 12px;
   padding: 11px 12px;
@@ -1811,10 +1814,11 @@ select:focus,
   color: var(--text-secondary);
   background: rgba(255, 255, 255, 0.035);
   border-radius: 5px;
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.65;
   text-align: left;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .application-update-warning {
@@ -1837,22 +1841,43 @@ select:focus,
 
 .application-update-progress {
   display: grid;
-  gap: 6px;
-  margin: 0 18px 12px;
+  flex-shrink: 0;
+  gap: 8px;
+  margin: 4px 18px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-progress-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  text-wrap: balance;
+}
+
+.update-progress-row strong {
+  color: var(--accent);
+}
+
+.update-progress-stats {
+  flex-wrap: wrap;
   color: var(--text-tertiary);
-  font-size: 10px;
+  font-size: 11px;
 }
 
-.application-update-progress > div {
-  height: 4px;
+.update-progress-track {
+  height: 5px;
+  margin-top: 0;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.07);
-  border-radius: 2px;
+  background: var(--border);
+  border-radius: 3px;
 }
 
-.application-update-progress span {
+.update-progress-track > span {
   display: block;
-  min-width: 12%;
   height: 100%;
   background: var(--accent);
   border-radius: inherit;
@@ -1860,7 +1885,8 @@ select:focus,
 }
 
 .application-update-modal .modal-actions {
-  justify-content: flex-end;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
 }
 
 .danger-text {
@@ -1938,6 +1964,18 @@ select:focus,
     animation: none;
   }
 
+  .update-progress-track.scan-progress span {
+    width: 38%;
+    left: 31%;
+  }
+
+  .update-progress-track > span {
+    transition: none;
+  }
+
+  .application-update-modal .spinning {
+    animation: none;
+  }
 }
 
 @media (max-width: 1120px) {

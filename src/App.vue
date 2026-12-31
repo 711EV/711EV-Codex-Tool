@@ -9,12 +9,12 @@ import AppTooltip from "./components/AppTooltip.vue";
 import ModalDialog from "./components/ModalDialog.vue";
 import WorkspaceGate from "./components/WorkspaceGate.vue";
 import OpenAILogo from "./components/OpenAILogo.vue";
-import { appUpdater } from "./services/appUpdater";
 import { backend, default711EvBaseUrl } from "./services/backend";
+import { useAppUpdate } from "./composables/useAppUpdate";
 import { useImageMcp } from "./composables/useImageMcp";
 import { useWorkspaceStore } from "./stores/workspace";
 import { useMessageStore, type MessageTone } from "./stores/messages";
-import type { ApplicationUpdate, ProviderConfigInput, ProviderBucket } from "./types";
+import type { ProviderConfigInput, ProviderBucket } from "./types";
 
 const workspace = useWorkspaceStore();
 const messages = useMessageStore();
@@ -36,10 +36,11 @@ const configSaving = ref(false);
 const configKeyVisible = ref(false);
 const switchPrompt = ref<string | null>(null);
 const switchRestarting = ref(false);
-const updateInfo = ref<ApplicationUpdate | null>(null);
-const updateOpen = ref(false);
-const updateChecking = ref(false);
-const updateInstalling = ref(false);
+const {
+  updateInfo, updateOpen, updateChecking, updateInstalling, updateProgress,
+  downloadSpeed, updateStatus, updateButton, checkUpdate, installUpdate, closeUpdate,
+} = useAppUpdate();
+const showDownloadStats = computed(() => updateProgress.value?.phase === "downloading");
 const providerRefreshing = ref<Record<string, boolean>>({});
 const providersRefreshing = ref(false);
 const storageRoot = ref<HTMLElement | null>(null);
@@ -66,6 +67,11 @@ watch(() => workspace.activeProfileId, () => {
 
 function handleKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape") return;
+  if (updateOpen.value) {
+    event.preventDefault();
+    closeUpdate();
+    return;
+  }
   if (storageMenuOpen.value) {
     storageMenuOpen.value = false;
     event.preventDefault();
@@ -75,8 +81,6 @@ function handleKeydown(event: KeyboardEvent) {
     closeImageMcp();
   } else if (switchPrompt.value && !switchRestarting.value) {
     switchPrompt.value = null;
-  } else if (updateOpen.value && !updateInstalling.value) {
-    updateOpen.value = false;
   } else if (configDialog.value && !configSaving.value) {
     configDialog.value = null;
   } else {
@@ -279,19 +283,6 @@ async function restartAfterSwitch() {
   finally { switchRestarting.value = false; }
 }
 const updateTooltip = computed(() => updateInfo.value ? `当前版本 v${appVersion}，发现新版本 v${updateInfo.value.version}` : `当前版本 v${appVersion}，点击检查更新`);
-async function checkUpdate() {
-  if (updateChecking.value || updateInstalling.value) return;
-  updateChecking.value = true;
-  try { updateInfo.value = await appUpdater.check(); updateOpen.value = Boolean(updateInfo.value); if (!updateInfo.value) notify(`当前已是最新版本 ${appVersion}`, "success"); }
-  catch (error) { notify(`检查更新失败：${error instanceof Error ? error.message : String(error)}`, "danger"); }
-  finally { updateChecking.value = false; }
-}
-async function installUpdate() {
-  if (!updateInfo.value || updateInstalling.value) return;
-  updateInstalling.value = true;
-  try { await appUpdater.install(() => {}); }
-  catch (error) { notify(`升级失败：${error instanceof Error ? error.message : String(error)}`, "danger"); updateInstalling.value = false; }
-}
 async function initializeWorkspace() {
   if (initializationInFlight || disposed) return;
   initializationInFlight = true;
@@ -331,8 +322,8 @@ onMounted(() => {
   if (isTauri()) {
     void listen("app://check-update", () => { void checkUpdate(); }).then((unlisten) => {
       if (disposed) unlisten(); else unlistenTrayUpdate = unlisten;
-    }).catch((error) => {
-      if (!disposed) notify(`更新通知监听失败：${String(error)}`, "danger");
+    }).catch(() => {
+      if (!disposed) notify("无法监听托盘更新请求，请使用底部的检查更新按钮", "danger");
     });
   }
   void initializeWorkspace();
@@ -435,7 +426,39 @@ onUnmounted(() => { disposed = true; workspace.clearCards(); window.removeEventL
       </template>
     </ModalDialog>
     <ModalDialog v-if="switchPrompt && !workspaceBlocked" title="是否重启 ChatGPT？" :close-disabled="switchRestarting" @close="switchPrompt = null"><p>配置已写入当前 CODEX_HOME。重启 ChatGPT 后，新供应商配置才会生效。</p><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="switchRestarting" @click="switchPrompt = null">暂不重启</button><span class="spacer" /><button class="primary-button" :disabled="switchRestarting" @click="restartAfterSwitch"><LoaderCircle v-if="switchRestarting" :size="15" class="spinning" /><RefreshCw v-else :size="15" />立即重启</button></div></template></ModalDialog>
-    <ModalDialog v-if="updateOpen && updateInfo" :title="`发现新版本 ${updateInfo.version}`" :close-disabled="updateInstalling" @close="updateOpen = false"><p>{{ updateInfo.body || '发现新版本，建议立即更新。' }}</p><template #actions><div class="modal-actions"><button class="secondary-button" @click="updateOpen = false">稍后</button><span class="spacer" /><button class="primary-button" :disabled="updateInstalling" @click="installUpdate">{{ updateInstalling ? '正在更新…' : '立即更新' }}</button></div></template></ModalDialog>
+    <ModalDialog v-if="updateOpen && updateInfo" :title="`发现新版本 ${updateInfo.version}`"
+      modal-class="application-update-modal" backdrop-class="high-priority"
+      :close-disabled="updateInstalling" @close="closeUpdate">
+      <p class="application-update-notes">{{ updateInfo.body || "发现新版本，建议立即更新。" }}</p>
+      <div v-if="updateProgress" class="application-update-progress">
+        <div class="update-progress-row">
+          <span role="status">{{ updateStatus }}</span>
+          <strong v-if="showDownloadStats && updateProgress.percent != null">{{ updateProgress.percent }}%</strong>
+        </div>
+        <div v-if="showDownloadStats || updateProgress.phase === 'connecting'"
+          class="update-progress-track" :class="{ 'scan-progress': updateProgress.percent == null }"
+          role="progressbar" aria-label="更新包下载进度" :aria-valuenow="updateProgress.percent ?? undefined">
+          <span v-if="updateProgress.percent == null" />
+          <span v-else :style="{ width: updateProgress.percent + '%' }" />
+        </div>
+        <div v-if="showDownloadStats" class="update-progress-row update-progress-stats">
+          <span>
+            {{ formatBytes(updateProgress.downloadedBytes) }}<template v-if="updateProgress.totalBytes != null"> / {{ formatBytes(updateProgress.totalBytes) }}</template>
+          </span>
+          <span>{{ downloadSpeed == null ? "—" : formatBytes(downloadSpeed) + "/s" }}</span>
+        </div>
+      </div>
+      <template #actions>
+        <div class="modal-actions">
+          <button type="button" class="secondary-button" :disabled="updateInstalling" @click="closeUpdate">稍后</button>
+          <span class="spacer" />
+          <button type="button" class="primary-button" :disabled="updateInstalling" @click="installUpdate">
+            <LoaderCircle v-if="updateInstalling" :size="14" class="spinning" aria-hidden="true" />
+            {{ updateButton }}
+          </button>
+        </div>
+      </template>
+    </ModalDialog>
     <ModalDialog v-if="imageMcpPrompt && !workspaceBlocked" :title="imageMcpPrompt.mode === 'repair' ? '修复生图' : '生图配置完成'" :close-disabled="imageMcpBusy" @close="closeImageMcp"><p>{{ imageMcpPrompt.mode === 'repair' ? '修复生图会关闭 ChatGPT 客户端。请先保存未完成的工作，修复完成后将重新启动。' : '重启 ChatGPT 后生图功能才能生效。' }}</p><template #actions><div class="modal-actions"><button class="secondary-button" :disabled="imageMcpBusy" @click="closeImageMcp">取消</button><span class="spacer" /><button class="primary-button" :disabled="imageMcpBusy" @click="confirmImageMcp"><LoaderCircle v-if="imageMcpBusy" :size="15" class="spinning" /><span>{{ imageMcpBusy ? '处理中…' : imageMcpPrompt.mode === 'repair' ? '重启并修复' : '立即重启' }}</span></button></div></template></ModalDialog>
     <TransitionGroup name="message" tag="div" class="app-message-region" role="status" aria-live="polite" aria-relevant="additions text"><div v-for="message in messages.messages" :key="message.id" class="app-message-notice"><div class="app-message" :class="`app-message--${message.tone}`" @mouseenter="messages.pauseMessage(message.id)" @mouseleave="messages.resumeMessage(message.id)"><CircleCheck v-if="message.tone === 'success'" class="app-message-icon app-message-icon--success" :size="15" aria-hidden="true" /><CircleAlert v-else-if="message.tone === 'danger'" class="app-message-icon app-message-icon--danger" :size="15" aria-hidden="true" /><TriangleAlert v-else-if="message.tone === 'warning'" class="app-message-icon app-message-icon--warning" :size="15" aria-hidden="true" /><Info v-else class="app-message-icon app-message-icon--info" :size="15" aria-hidden="true" /><span>{{ message.content }}</span></div></div></TransitionGroup>
   </div>

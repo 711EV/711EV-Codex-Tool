@@ -44,6 +44,7 @@ export interface ApplicationUpdate {
 }
 
 export interface UpdateDownloadProgress {
+  phase: "connecting" | "downloading" | "installing" | "restarting";
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number | null;
